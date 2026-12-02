@@ -1270,10 +1270,10 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 	for (i = 0; i < nr_entries; i++) {
 		clear_bit(offset + i, si->zeromap);
 		zswap_invalidate(swp_entry(si->type, offset + i));
-#ifdef CONFIG_HERMIT
-		hermit_backend_invalidate(swp_entry(si->type, offset + i));
-#endif
 	}
+#ifdef CONFIG_HERMIT
+	hermit_backend_invalidate_range(swp_entry(si->type, offset), nr_entries);
+#endif
 
 	if (si->flags & SWP_BLKDEV)
 		swap_slot_free_notify =

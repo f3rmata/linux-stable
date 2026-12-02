@@ -11,6 +11,8 @@
 #include <linux/seq_file.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
+#include "hermit_residency.h"
 
 struct hermit_time_stat {
 	atomic64_t total_ns;
@@ -276,6 +278,7 @@ DEFINE_DEBUGFS_ATTRIBUTE(hermit_adc_enable_fops, hermit_adc_enable_get,
  */
 void hermit_stats_debugfs_init(struct dentry *root)
 {
+	hermit_residency_init(root);
 	debugfs_create_file("adc_stats", S_IRUSR, root, NULL, &hermit_adc_fops);
 	debugfs_create_file("adc_enable", S_IRUSR | S_IWUSR, root, NULL,
 			    &hermit_adc_enable_fops);

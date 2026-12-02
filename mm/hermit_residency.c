@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/debugfs.h>
+#include <linux/mm.h>
+#include <linux/random.h>
+#include <linux/seq_file.h>
+#include "hermit_residency.h"
+#include "joint_ctl.h"
+
+unsigned long reserve_gate_pages;
+u32 residency_probe_mode;
+u32 probe_shift;
+static atomic64_t counts[10][NR_RESIDENCY_STATS];
+static const char * const names[] = {
+	"candidates", "rejected", "charged", "installed", "sampled", "harvested",
+	"lost_free", "lost_split", "lost_migrate", "lost_mapping", "write_fault_skipped",
+	"total_subpages", "young_subpages", "util_lt_12_5", "util_12_5_25",
+	"util_25_50", "util_50_75", "util_ge_75", "all_clean_folios", "all_clean_bytes",
+	"partial_dirty_folios", "partial_dirty_clean_bytes", "partial_dirty_runs",
+	"full_dirty_folios"
+};
+static_assert(ARRAY_SIZE(names) == NR_RESIDENCY_STATS);
+static_assert(PG_hermit_residency >= 8 && !(PAGE_FLAGS_SECOND & BIT(PG_hermit_residency)));
+
+void hermit_residency_count(unsigned int order, enum residency_stat stat)
+{
+	if (order < ARRAY_SIZE(counts))
+		atomic64_inc(&counts[order][stat]);
+}
+
+static int residency_show(struct seq_file *s, void *unused)
+{
+	bool probe = !!s->private;
+	int first = probe ? SAMPLED : CANDIDATES, end = probe ? NR_RESIDENCY_STATS : SAMPLED;
+	int k, i;
+
+	seq_puts(s, "order");
+	for (i = first; i < end; i++)
+		seq_printf(s, " %s", names[i]);
+	seq_putc(s, '\n');
+	for (k = probe ? 2 : 0; k < ARRAY_SIZE(counts); k++) {
+		seq_printf(s, "%d", k);
+		for (i = first; i < end; i++)
+			seq_printf(s, " %lld", atomic64_read(&counts[k][i]));
+		seq_putc(s, '\n');
+	}
+	return 0;
+}
+
+static ssize_t residency_write(struct file *file, const char __user *buf,
+			       size_t len, loff_t *ppos)
+{
+	bool probe = !!file_inode(file)->i_private;
+	unsigned int value;
+	int k, i;
+
+	if (kstrtouint_from_user(buf, len, 0, &value) || value)
+		return -EINVAL;
+	for (k = 0; k < ARRAY_SIZE(counts); k++)
+		for (i = probe ? SAMPLED : CANDIDATES; i < (probe ? NR_RESIDENCY_STATS : SAMPLED); i++)
+			atomic64_set(&counts[k][i], 0);
+	return len;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(residency);
+
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+DEFINE_SHOW_ATTRIBUTE(joint_stats);
+#endif
+
+void hermit_residency_init(struct dentry *root)
+{
+	umode_t rw = S_IRUSR | S_IWUSR;
+
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	debugfs_create_u32("joint_ctl_enable", rw, root, &joint_ctl_enable);
+	debugfs_create_file("joint_ctl_stats", 0400, root, NULL, &joint_stats_fops);
+#endif
+	debugfs_create_ulong("reserve_gate_pages", rw, root, &reserve_gate_pages);
+	debugfs_create_file("reserve_gate_stats", rw, root, NULL, &residency_fops);
+	debugfs_create_u32("residency_probe_shift", rw, root, &probe_shift);
+	debugfs_create_u32("residency_probe_mode", rw, root, &residency_probe_mode);
+	debugfs_create_file("residency_probe_stats", rw, root, &probe_shift, &residency_fops);
+}
+
+/* Called after the last possible installation failure, with folio and PTL locked. */
+bool hermit_probe_install(struct folio *folio, struct mm_struct *mm,
+			  unsigned long addr, pte_t *ptep, pte_t pte, unsigned int idx,
+			  unsigned int nr, bool write_fault)
+{
+	unsigned int mode = READ_ONCE(residency_probe_mode), shift = READ_ONCE(probe_shift);
+	unsigned int order = folio_order(folio);
+
+	if (!mode || mode > 3 || order < 2 || order > 9 || nr != BIT(order) ||
+	    !folio_test_anon(folio))
+		return false;
+	if (write_fault) {
+		hermit_residency_count(order, WRITE_FAULT_SKIPPED);
+		return false;
+	}
+	if ((shift && (get_random_u32() & (BIT_ULL(min(shift, 32U)) - 1))) ||
+	    test_and_set_bit(PG_hermit_residency, &folio_page(folio, 1)->flags.f))
+		return false;
+	hermit_residency_count(order, SAMPLED);
+	if (mode == 1)
+		return false;
+	if (idx)
+		set_ptes(mm, addr, ptep, pte_mkold(pte), idx);
+	set_ptes(mm, addr + idx * PAGE_SIZE, ptep + idx,
+		 pte_mkyoung(pte_advance_pfn(pte, idx)), 1);
+	if (++idx < nr)
+		set_ptes(mm, addr + idx * PAGE_SIZE, ptep + idx,
+			 pte_mkold(pte_advance_pfn(pte, idx)), nr - idx);
+	return true;
+}
+
+/* A full, unaliased PTE mapping in one locked PTE table is required for
+ * whole-folio dirty classifications. Discard an incomplete observation.
+ */
+void hermit_probe_harvest(struct folio *folio, struct vm_area_struct *vma,
+			  unsigned long address, pte_t *ptep)
+{
+	unsigned int nr = folio_nr_pages(folio), k = folio_order(folio);
+	unsigned int i, young = 0, dirty = 0, runs = 0;
+	unsigned long start = ALIGN_DOWN(address, nr * PAGE_SIZE);
+	unsigned long pfn = folio_pfn(folio);
+	bool prev = false;
+
+	if (!test_and_clear_bit(PG_hermit_residency, &folio_page(folio, 1)->flags.f))
+		return;
+	if (start < vma->vm_start || start + nr * PAGE_SIZE > pmd_addr_end(start, vma->vm_end) ||
+	    folio_mapcount(folio) != nr)
+		goto lost;
+	ptep -= (address - start) >> PAGE_SHIFT;
+	for (i = 0; i < nr; i++) {
+		pte_t pte = ptep_get(ptep + i);
+		bool d;
+
+		if (!pte_present(pte) || pte_special(pte) || pte_pfn(pte) != pfn + i)
+			goto lost;
+		young += !!pte_young(pte);
+		d = pte_dirty(pte);
+		dirty += d;
+		runs += d && !prev;
+		prev = d;
+	}
+	hermit_residency_count(k, HARVESTED);
+	atomic64_add(nr, &counts[k][TOTAL_SUBPAGES]);
+	atomic64_add(young, &counts[k][YOUNG_SUBPAGES]);
+	hermit_residency_count(k, young * 8 < nr ? UTIL_0 : young * 4 < nr ? UTIL_1 :
+			       young * 2 < nr ? UTIL_2 : young * 4 < nr * 3 ? UTIL_3 : UTIL_4);
+	if (!dirty) {
+		hermit_residency_count(k, ALL_CLEAN);
+		atomic64_add(nr * PAGE_SIZE, &counts[k][CLEAN_BYTES]);
+	} else if (dirty == nr) {
+		hermit_residency_count(k, FULL_DIRTY);
+	} else {
+		hermit_residency_count(k, PARTIAL_DIRTY);
+		atomic64_add((nr - dirty) * PAGE_SIZE, &counts[k][PARTIAL_CLEAN_BYTES]);
+		atomic64_add(runs, &counts[k][DIRTY_RUNS]);
+	}
+	return;
+lost:
+	hermit_residency_count(k, LOST_MAPPING);
+}

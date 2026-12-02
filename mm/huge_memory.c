@@ -43,6 +43,8 @@
 #include <asm/tlb.h>
 #include <asm/pgalloc.h>
 #include "internal.h"
+#include "hermit_retain.h"
+#include "hermit_residency.h"
 #include "swap.h"
 
 #define CREATE_TRACE_POINTS
@@ -3291,6 +3293,8 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
 	long nr_pages = 1 << old_order;
 	long i;
 
+	hermit_retain_drop(folio, false);
+	hermit_probe_lost(folio, LOST_SPLIT);
 	folio_clear_has_hwpoisoned(folio);
 
 	/* Check first new_nr_pages since the loop below skips them */

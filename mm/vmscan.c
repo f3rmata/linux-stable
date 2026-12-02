@@ -74,6 +74,8 @@
 #include <linux/sched/sysctl.h>
 
 #include "internal.h"
+#include "hermit_retain.h"
+#include "joint_ctl.h"
 #include "swap.h"
 
 #define CREATE_TRACE_POINTS
@@ -795,6 +797,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 
 		if (reclaimed && !mapping_exiting(mapping))
 			shadow = workingset_eviction(folio, target_memcg);
+		hermit_retain_drop(folio, reclaimed);
 		__swap_cache_del_folio(ci, folio, swap, shadow);
 		memcg1_swapout(folio, swap);
 		swap_cluster_unlock_irq(ci);
@@ -3789,6 +3792,8 @@ restart:
 		if (!folio)
 			continue;
 
+		if (last != folio)
+			joint_before_clear(folio, args->vma, addr, pte + i);
 		if (!ptep_clear_young_notify(args->vma, addr, pte + i))
 			continue;
 
@@ -4580,6 +4585,8 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 		if (!folio)
 			continue;
 
+		if (last != folio)
+			joint_before_clear(folio, vma, addr, pte + i);
 		if (!ptep_clear_young_notify(vma, addr, pte + i))
 			continue;
 

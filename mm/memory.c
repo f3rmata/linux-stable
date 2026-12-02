@@ -97,7 +97,11 @@
 #include <asm/tlbflush.h>
 
 #include "pgalloc-track.h"
+#include "hermit_retain.h"
 #include "internal.h"
+#include <linux/random.h>
+#include "joint_ctl.h"
+#include "hermit_residency.h"
 #include "swap.h"
 
 #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
@@ -4468,12 +4472,47 @@ static vm_fault_t handle_pte_marker(struct vm_fault *vmf)
 	return VM_FAULT_SIGBUS;
 }
 
+/* Publish the sampled mapping under the existing PTE lock. The demand
+ * subpage starts young; adjacent subpages get their A-bit from real loads.
+ */
+static inline bool joint_install(struct folio *folio, struct mm_struct *mm,
+			  unsigned long addr, pte_t *ptep, pte_t pte,
+			  unsigned int idx, unsigned int nr, bool write)
+{
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	unsigned int shift;
+
+	if (!joint_sampling() || write || nr < 4 || nr > 512 ||
+	    nr != folio_nr_pages(folio) || !folio_test_anon(folio))
+		return false;
+	shift = joint_enabled() ? 4 : READ_ONCE(probe_shift);
+	if (shift && (get_random_u32() & (BIT_ULL(min(shift, 32U)) - 1)))
+		return false;
+	if (test_and_set_bit(PG_joint_sample, &folio_page(folio, 1)->flags.f))
+		return false;
+	if (idx)
+		set_ptes(mm, addr, ptep, pte_mkold(pte), idx);
+	set_ptes(mm, addr + idx * PAGE_SIZE, ptep + idx,
+		 pte_mkyoung(pte_advance_pfn(pte, idx)), 1);
+	if (++idx < nr)
+		set_ptes(mm, addr + idx * PAGE_SIZE, ptep + idx,
+			 pte_mkold(pte_advance_pfn(pte, idx)), nr - idx);
+	return true;
+#else
+	return false;
+#endif
+}
+
 static struct folio *__alloc_swap_folio(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct folio *folio;
 	swp_entry_t entry;
 
+#ifdef CONFIG_HERMIT
+	if (unlikely(READ_ONCE(reserve_gate_pages)))
+		hermit_residency_count(0, CANDIDATES);
+#endif
 	folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, vmf->address);
 	if (!folio)
 		return NULL;
@@ -4485,6 +4524,10 @@ static struct folio *__alloc_swap_folio(struct vm_fault *vmf)
 		return NULL;
 	}
 
+#ifdef CONFIG_HERMIT
+	if (unlikely(READ_ONCE(reserve_gate_pages)))
+		hermit_residency_count(0, CHARGED);
+#endif
 	return folio;
 }
 
@@ -4564,6 +4607,10 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 	spinlock_t *ptl;
 	pte_t *pte;
 	gfp_t gfp;
+#ifdef CONFIG_HERMIT
+	unsigned long joint_reserve = 0;
+#endif
+	unsigned int explore = 0;
 	int order;
 
 	/*
@@ -4605,6 +4652,12 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 	orders = thp_swap_suitable_orders(swp_offset(entry), vmf->address,
 					  vma_orders);
 
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	if (unlikely(joint_enabled())) {
+		joint_reserve = READ_ONCE(reserve_gate_pages) ?: 512;
+		orders = joint_orders(vmf, entry, orders, joint_reserve, &explore);
+	}
+#endif
 	if (!orders) {
 #ifdef CONFIG_HERMIT
 		if (vmf->hermit_folio_order)
@@ -4664,15 +4717,32 @@ hermit_alloc:
 #endif
 		gfp = vma_thp_gfp_mask(vma);
 	while (orders) {
+#ifdef CONFIG_HERMIT
+		unsigned long reserve = READ_ONCE(reserve_gate_pages);
+
+		if (unlikely(reserve)) {
+			hermit_residency_count(order, CANDIDATES);
+			if (reserve > joint_reserve &&
+			    hermit_reserve_reject(vma->vm_mm, entry, order, reserve)) {
+				hermit_residency_count(order, REJECTED);
+				order = next_order(&orders, order);
+				continue;
+			}
+		}
+#endif
 		addr = ALIGN_DOWN(vmf->address, PAGE_SIZE << order);
 		folio = vma_alloc_folio(gfp, order, vma, addr);
 		if (folio) {
 			if (!mem_cgroup_swapin_charge_folio(folio, vma->vm_mm,
 							    gfp, entry)) {
 #ifdef CONFIG_HERMIT
+				if (unlikely(reserve))
+					hermit_residency_count(order, CHARGED);
 				if (vmf->hermit_folio_order)
 					hermit_policy_medium_used(order);
 #endif
+				if (unlikely(explore == (unsigned int)order))
+					joint_explored(folio);
 				return folio;
 			}
 			count_mthp_stat(order, MTHP_STAT_SWPIN_FALLBACK_CHARGE);
@@ -4834,6 +4904,60 @@ static bool hermit_swapin_folio(struct vm_fault *vmf)
 #endif
 
 #ifdef CONFIG_HERMIT
+/* swapcache_prepare pins every slot until this fault either publishes
+ * or drops the reservation. The final PTL excludes fork of these PTEs.
+ */
+static bool hermit_retain_candidate(struct vm_fault *vmf, struct folio *folio)
+{
+#if defined(CONFIG_MEMCG) && defined(CONFIG_THP_SWAP)
+	struct vm_area_struct *vma = vmf->vma;
+
+	return READ_ONCE(retain_mthp_swapcache) &&
+	       folio_order(folio) >= 2 && folio_order(folio) <= 9 &&
+	       !(vmf->flags & FAULT_FLAG_WRITE) && vma_is_anonymous(vma) &&
+	       !(vma->vm_flags & (VM_SHARED | VM_MERGEABLE | VM_LOCKED)) &&
+	       !userfaultfd_armed(vma) && !pte_swp_uffd_wp(vmf->orig_pte) &&
+	       !mem_cgroup_disabled() && cgroup_subsys_on_dfl(memory_cgrp_subsys);
+#else
+	return false;
+#endif
+}
+
+static bool hermit_retain_commit(struct swap_info_struct *si, struct folio *folio,
+				 swp_entry_t entry, pte_t pte)
+{
+#if defined(CONFIG_MEMCG) && defined(CONFIG_THP_SWAP)
+	unsigned int nr = folio_nr_pages(folio);
+	unsigned long offset = swp_offset(entry);
+	struct swap_cluster_info *ci;
+	bool single;
+
+	if (!READ_ONCE(retain_mthp_swapcache) ||
+	    !hermit_backend_readable_extent(entry, folio_order(folio))) {
+		hermit_retain_count(RETAIN_REVALIDATE);
+		return false;
+	}
+	/* swap_pte_batch has compared all flags, including exclusive, with
+	 * this base PTE. A continued or shmem count cannot match this byte.
+	 */
+	ci = swap_cluster_lock(si, offset);
+	single = pte_swp_exclusive(pte) &&
+		 !memchr_inv(si->swap_map + offset, SWAP_HAS_CACHE | 1, nr);
+	swap_cluster_unlock(ci);
+	if (!single) {
+		hermit_retain_count(RETAIN_NON_EXCL);
+		return false;
+	}
+	if (!hermit_retain_admit(folio)) {
+		hermit_retain_count(RETAIN_WATERMARK);
+		return false;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 static int hermit_direct_swapin(struct folio *folio, struct hermit_io *io,
 				bool *pending, u64 *start_ns)
 {
@@ -5120,11 +5244,13 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	u64 hermit_read_start_ns = 0;
 	u64 hermit_fault_start_ns = ktime_get_mono_fast_ns();
 	bool hermit_read_pending = false;
+	bool retain = false, retained_hit = false;
 	bool hermit_swap_fault = false;
 	bool hermit_major_fault = false;
 	bool hermit_remote_fault = false;
 	bool hermit_prefetch_hit = false;
 	bool hermit_force_base = false;
+	bool write_fault = vmf->flags & FAULT_FLAG_WRITE;
 	u64 hermit_observe_start_ns = READ_ONCE(hermit_pebs_enabled) &&
 						      vmf->hermit_fault_pc ?
 					      ktime_get_ns() :
@@ -5337,7 +5463,15 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				folio->swap = entry;
 #ifdef CONFIG_HERMIT
 				if (hermit_direct) {
-					int err = hermit_direct_swapin(
+					int err;
+
+					if (hermit_retain_candidate(vmf, folio)) {
+						hermit_retain_count(RETAIN_ATTEMPTS);
+						retain = hermit_backend_readable_extent(entry, folio_order(folio));
+						if (!retain)
+							hermit_retain_count(RETAIN_REVALIDATE);
+					}
+					err = hermit_direct_swapin(
 						folio, &hermit_io,
 						&hermit_read_pending,
 						&hermit_read_start_ns);
@@ -5351,6 +5485,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 						 */
 						swapcache_clear(si, entry,
 								nr_pages);
+						if (retain)
+							hermit_retain_count(RETAIN_REVALIDATE);
+						retain = false;
 						need_clear_cache = false;
 						folio_unlock(folio);
 						folio_put(folio);
@@ -5375,9 +5512,11 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				folio_add_lru(folio);
 
 #ifdef CONFIG_HERMIT
-				if (hermit_read_pending) {
-					/* Async remote load in flight; polled below. */
-				} else if (!hermit_direct)
+				if (hermit_direct) {
+					/* Pending I/O releases the lock when polled below. */
+					if (!hermit_read_pending)
+						folio_unlock(folio);
+				} else
 #endif
 					swap_read_folio(folio, NULL);
 				folio->private = NULL;
@@ -5509,6 +5648,10 @@ swapin_allocated:
 		    swap_pte_batch(folio_ptep, nr, folio_pte) != nr)
 			goto out_nomap;
 
+#ifdef CONFIG_HERMIT
+		if (retain)
+			retain = hermit_retain_commit(si, folio, entry, folio_pte);
+#endif
 		page_idx = idx;
 		address = folio_start;
 		ptep = folio_ptep;
@@ -5602,6 +5745,11 @@ check_folio:
 	 * when reading from swap. This metadata may be indexed by swap entry
 	 * so this must be called before swap_free().
 	 */
+#ifdef CONFIG_HERMIT
+	retained_hit = swapcache == folio && hermit_retained(folio) && !hermit_major_fault;
+	if (retained_hit)
+		hermit_retain_count(RETAIN_CACHE_HITS);
+#endif
 	arch_swap_restore(folio_swap(entry, folio), folio);
 
 	/*
@@ -5658,7 +5806,11 @@ check_folio:
 		VM_WARN_ON_ONCE(folio_test_large(folio) &&
 				folio_test_swapcache(folio));
 		VM_WARN_ON_FOLIO(!folio_test_locked(folio), folio);
-		if (folio_order(folio) == PMD_ORDER)
+		if (folio_order(folio) == PMD_ORDER
+#ifdef CONFIG_HERMIT
+		    || retain
+#endif
+		    )
 			folio_add_new_anon_rmap_ptes(folio, vma, address,
 						     rmap_flags);
 		else
@@ -5671,9 +5823,26 @@ check_folio:
 
 	VM_BUG_ON(!folio_test_anon(folio) ||
 		  (pte_write(pte) && !PageAnonExclusive(page)));
-	hermit_adc_call(ADC_SETPTE,
-			set_ptes(vma->vm_mm, address, ptep, pte, nr_pages));
+	{
+		HERMIT_ADC_SCOPE(ADC_SETPTE);
 #ifdef CONFIG_HERMIT
+		if (retain) {
+			swap_cache_add_folio(folio, entry, &shadow);
+			need_clear_cache = false;
+			hermit_retain_publish(folio);
+		}
+		if (retained_hit ||
+		    (!joint_install(folio, vma->vm_mm, address, ptep, pte,
+				    page_idx, nr_pages, write_fault) &&
+		    !(unlikely(hermit_legacy_probe_enabled()) && nr_pages > 1 &&
+		      hermit_probe_install(folio, vma->vm_mm, address, ptep, pte,
+					   page_idx, nr_pages, write_fault))))
+#endif
+			set_ptes(vma->vm_mm, address, ptep, pte, nr_pages);
+	}
+#ifdef CONFIG_HERMIT
+	if (unlikely(READ_ONCE(reserve_gate_pages)) && (need_clear_cache || retain))
+		hermit_residency_count(folio_order(folio), INSTALLED);
 	if (hermit_remote_fault) {
 		unsigned int mapped = 0;
 
@@ -5769,6 +5938,10 @@ out_nomap:
 out_page:
 	folio_unlock(folio);
 out_release:
+#ifdef CONFIG_HERMIT
+	if (retain)
+		hermit_retain_count(RETAIN_REVALIDATE);
+#endif
 	folio_put(folio);
 	if (folio != swapcache && swapcache) {
 		folio_unlock(swapcache);

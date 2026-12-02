@@ -37,6 +37,7 @@
 #endif
 #include <linux/zswap.h>
 #include "swap.h"
+#include "hermit_retain.h"
 
 static void __end_swap_bio_write(struct bio *bio)
 {
@@ -277,14 +278,9 @@ int swap_writeout_order(struct folio *folio, struct swap_iocb **swap_plug,
 	}
 
 #ifdef CONFIG_HERMIT
+	hermit_retain_writeout(folio);
 	/* This writeout starts a new authoritative generation for every slot. */
-	{
-		unsigned int i;
-
-		for (i = 0; i < folio_nr_pages(folio); i++)
-			hermit_backend_invalidate(
-				page_swap_entry(folio_page(folio, i)));
-	}
+	hermit_backend_invalidate_range(folio->swap, folio_nr_pages(folio));
 #endif
 
 	/*
@@ -467,12 +463,10 @@ void hermit_swap_write_batch(struct hermit_batch *batch)
 	hermit_latency_add(HMT_LAT_BACKEND_WRITE, ktime_get_ns() - start);
 }
 
-static void hermit_swap_read_complete(struct folio *folio, u64 start_ns,
-				      int ret)
+static void hermit_swap_read_result(struct folio *folio, u64 start_ns, int ret)
 {
 	if (ret) {
 		hermit_stat_inc(HMT_STAT_BACKEND_ERROR);
-		folio_unlock(folio);
 		return;
 	}
 
@@ -484,6 +478,11 @@ static void hermit_swap_read_complete(struct folio *folio, u64 start_ns,
 	count_vm_events(PSWPIN, folio_nr_pages(folio));
 	if (!folio_test_uptodate(folio))
 		folio_mark_uptodate(folio);
+}
+
+static void hermit_swap_read_complete(struct folio *folio, u64 start_ns, int ret)
+{
+	hermit_swap_read_result(folio, start_ns, ret);
 	folio_unlock(folio);
 }
 
@@ -524,9 +523,8 @@ static bool hermit_swap_read_folio(struct folio *folio)
  * when the native swap device lacks SWP_SYNCHRONOUS_IO, and after an async
  * submit failure it could also issue a second remote load of the same entry.
  *
- * Returns 0 when the read was handled (the folio has been unlocked by
- * hermit_swap_read_complete), or -ENOENT when the entry is no longer served
- * by the backend and the caller must retry through the native swapcache path.
+ * Returns with the folio locked for refault accounting and LRU insertion.
+ * On -ENOENT the caller must retry through the native swapcache path.
  */
 int hermit_swap_read_folio_sync(struct folio *folio)
 {
@@ -548,7 +546,7 @@ int hermit_swap_read_folio_sync(struct folio *folio)
 	start_ns = ktime_get_mono_fast_ns();
 	ret = hermit_backend_load(&io, false);
 	hermit_backend_account(io.folio_order, false, io.fallback, ret);
-	hermit_swap_read_complete(folio, start_ns, ret);
+	hermit_swap_read_result(folio, start_ns, ret);
 	return 0;
 }
 

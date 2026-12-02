@@ -30,6 +30,7 @@
 #include <linux/huge_mm.h>
 #include <linux/shmem_fs.h>
 #include "internal.h"
+#include "hermit_retain.h"
 #include "swap_table.h"
 #include "swap.h"
 
@@ -214,6 +215,7 @@ void __swap_cache_del_folio(struct swap_cluster_info *ci, struct folio *folio,
 			     swp_tb_to_folio(old_tb) != folio);
 	} while (++ci_off < ci_end);
 
+	hermit_retain_drop(folio, false);
 	folio->swap.val = 0;
 	folio_clear_swapcache(folio);
 	node_stat_mod_folio(folio, NR_FILE_PAGES, -nr_pages);
@@ -266,6 +268,7 @@ void __swap_cache_replace_folio(struct swap_cluster_info *ci, struct folio *old,
 	unsigned int ci_end = ci_off + nr_pages;
 	unsigned long old_tb, new_tb;
 
+	hermit_retain_migrate(old, new);
 	VM_WARN_ON_ONCE(!folio_test_swapcache(old) ||
 			!folio_test_swapcache(new));
 	VM_WARN_ON_ONCE(!folio_test_locked(old) || !folio_test_locked(new));

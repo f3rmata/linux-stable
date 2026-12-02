@@ -49,6 +49,7 @@
 #include <trace/events/migrate.h>
 
 #include "internal.h"
+#include "hermit_residency.h"
 #include "swap.h"
 
 static const struct movable_operations *offline_movable_ops;
@@ -1105,6 +1106,7 @@ static int move_to_new_folio(struct folio *dst, struct folio *src,
 		rc = fallback_migrate_folio(mapping, dst, src, mode);
 
 	if (!rc) {
+		hermit_probe_lost(src, LOST_MIGRATE);
 		/*
 		 * For pagecache folios, src->mapping must be cleared before src
 		 * is freed. Anonymous folios must stay anonymous until freed.

@@ -82,6 +82,8 @@
 #include <trace/events/migrate.h>
 
 #include "internal.h"
+#include "joint_ctl.h"
+#include "hermit_residency.h"
 
 static struct kmem_cache *anon_vma_cachep;
 static struct kmem_cache *anon_vma_chain_cachep;
@@ -838,6 +840,35 @@ out:
 	return pmd;
 }
 
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+/* The caller holds this PTE table's lock. Claim once, then validate
+ * every PFN before contributing to either side of the density estimate.
+ */
+void joint_harvest(struct folio *folio, struct vm_area_struct *vma,
+		   unsigned long addr, pte_t *ptep)
+{
+	unsigned int i, young = 0, nr = folio_nr_pages(folio);
+	unsigned long start = ALIGN_DOWN(addr, nr * PAGE_SIZE);
+	unsigned long pfn = folio_pfn(folio);
+
+	if (!test_and_clear_bit(PG_joint_sample, &folio_page(folio, 1)->flags.f))
+		return;
+	if (nr > 512 || start < vma->vm_start ||
+	    start + nr * PAGE_SIZE > pmd_addr_end(start, vma->vm_end) ||
+	    folio_mapcount(folio) != nr)
+		return;
+	ptep -= (addr - start) >> PAGE_SHIFT;
+	for (i = 0; i < nr; i++) {
+		pte_t pte = ptep_get(ptep + i);
+
+		if (!pte_present(pte) || pte_special(pte) || pte_pfn(pte) != pfn + i)
+			return;
+		young += !!pte_young(pte);
+	}
+	joint_record(folio, nr, young);
+}
+#endif
+
 struct folio_referenced_arg {
 	int mapcount;
 	int referenced;
@@ -853,6 +884,7 @@ static bool folio_referenced_one(struct folio *folio,
 {
 	struct folio_referenced_arg *pra = arg;
 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
+	pmd_t *checked_pmd = NULL;
 	int ptes = 0, referenced = 0;
 
 	while (page_vma_mapped_walk(&pvmw)) {
@@ -897,6 +929,13 @@ static bool folio_referenced_one(struct folio *folio,
 			return false;
 		}
 
+		/* Successive PTEs in one table retain the same PTL. A new
+		 * complete tagged mapping cannot appear until it is dropped.
+		 */
+		if (pvmw.pte && checked_pmd != pvmw.pmd) {
+			joint_before_clear(folio, vma, address, pvmw.pte);
+			checked_pmd = pvmw.pmd;
+		}
 		if (lru_gen_enabled() && pvmw.pte) {
 			if (lru_gen_look_around(&pvmw))
 				referenced++;
@@ -1713,6 +1752,7 @@ static __always_inline void __folio_remove_rmap(struct folio *folio,
 	int last = 0, nr = 0, nr_pmdmapped = 0;
 	bool partially_mapped = false;
 
+	joint_cancel(folio);
 	__folio_rmap_sanity_checks(folio, page, nr_pages, level);
 
 	switch (level) {
@@ -1910,6 +1950,7 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 {
 	struct mm_struct *mm = vma->vm_mm;
 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
+	pmd_t *checked_pmd = NULL;
 	bool anon_exclusive, ret = true;
 	pte_t pteval;
 	struct page *subpage;
@@ -2016,6 +2057,18 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 			}
 		}
 
+#ifdef CONFIG_HERMIT
+		if (unlikely(READ_ONCE(residency_probe_mode) == 3) && pvmw.pte &&
+		    hermit_probe_tagged(folio))
+			hermit_probe_harvest(folio, vma, pvmw.address, pvmw.pte);
+#endif
+		/* Successive PTEs in one table retain the same PTL. A new
+		 * complete tagged mapping cannot appear until it is dropped.
+		 */
+		if (pvmw.pte && checked_pmd != pvmw.pmd) {
+			joint_before_clear(folio, vma, pvmw.address, pvmw.pte);
+			checked_pmd = pvmw.pmd;
+		}
 		/* Unexpected PMD-mapped THP? */
 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
 
