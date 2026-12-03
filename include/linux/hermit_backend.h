@@ -9,10 +9,6 @@ struct dentry;
 struct hermit_backend_ops;
 
 #define HERMIT_BATCH_MAX 16
-/* Base pages one fault may predict; split into HERMIT_BATCH_MAX SG batches
- * that are all in flight before the fault polls the first one.
- */
-#define HERMIT_SWAPIN_MAX 64
 
 /* Each member selects one base page. Its folio stays live until poll completes. */
 struct hermit_batch {

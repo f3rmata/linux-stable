@@ -70,13 +70,10 @@
 #include <linux/memory-tiers.h>
 #include <linux/debugfs.h>
 #include <linux/userfaultfd_k.h>
-#include <linux/hermit_policy.h>
 #ifdef CONFIG_HERMIT
 #include <linux/hermit.h>
 #include <linux/hermit_backend.h>
 #include <linux/hermit_stats.h>
-#include <linux/hermit_pebs.h>
-#include <linux/ptrace.h>
 #include <linux/memcontrol.h>
 #endif
 #include <linux/dax.h>
@@ -4537,8 +4534,8 @@ static struct folio *__alloc_swap_folio(struct vm_fault *vmf)
  * Check if the PTEs within a range are contiguous swap entries
  * and have consistent swapcache, zeromap.
  */
-static enum swapin_extent swapin_thp_check(struct vm_fault *vmf, pte_t *ptep,
-					   int nr_pages)
+static bool swapin_thp_check(struct vm_fault *vmf, pte_t *ptep,
+			     int nr_pages)
 {
 	unsigned long addr;
 	swp_entry_t entry;
@@ -4550,10 +4547,10 @@ static enum swapin_extent swapin_thp_check(struct vm_fault *vmf, pte_t *ptep,
 	pte = ptep_get(ptep);
 
 	if (!pte_same(pte, pte_move_swp_offset(vmf->orig_pte, -idx)))
-		return SWAPIN_EXTENT_SWPBATCH;
+		return false;
 	entry = pte_to_swp_entry(pte);
 	if (swap_pte_batch(ptep, nr_pages, pte) != nr_pages)
-		return SWAPIN_EXTENT_SWPBATCH;
+		return false;
 
 	/*
 	 * swap_read_folio() can't handle the case a large folio is hybridly
@@ -4561,16 +4558,16 @@ static enum swapin_extent swapin_thp_check(struct vm_fault *vmf, pte_t *ptep,
 	 * things might be added once zswap support large folios.
 	 */
 	if (unlikely(swap_zeromap_batch(entry, nr_pages, NULL) != nr_pages))
-		return SWAPIN_EXTENT_CACHE;
+		return false;
 	if (unlikely(non_swapcache_batch(entry, nr_pages) != nr_pages))
-		return SWAPIN_EXTENT_CACHE;
+		return false;
 
 #ifdef CONFIG_HERMIT
 	if (!hermit_backend_swapin_extent(entry, ilog2(nr_pages)))
-		return SWAPIN_EXTENT_REMOTE;
+		return false;
 #endif
 
-	return SWAPIN_EXTENT_OK;
+	return true;
 }
 
 static inline unsigned long thp_swap_suitable_orders(pgoff_t swp_offset,
@@ -4600,7 +4597,6 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long candidate_orders = BIT(PMD_ORDER) - 1;
-	unsigned long vma_orders;
 	unsigned long orders;
 	struct folio *folio;
 	unsigned long addr;
@@ -4649,9 +4645,9 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 	 */
 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
 					  candidate_orders);
-	vma_orders = thp_vma_suitable_orders(vma, vmf->address, orders);
+	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
 	orders = thp_swap_suitable_orders(swp_offset(entry), vmf->address,
-					  vma_orders);
+					  orders);
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 	if (unlikely(joint_enabled())) {
@@ -4659,28 +4655,8 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 		orders = joint_orders(vmf, entry, orders, joint_reserve, &explore);
 	}
 #endif
-	if (!orders) {
-#ifdef CONFIG_HERMIT
-		if (vmf->hermit_folio_order)
-			hermit_policy_medium_extent(
-				vma_orders ? SWAPIN_EXTENT_ALIGN :
-					     SWAPIN_EXTENT_NO_ORDER);
-#endif
+	if (!orders)
 		goto fallback;
-	}
-
-#ifdef CONFIG_HERMIT
-	/* A MEDIUM order the caller already validated under this PTE lock: the
-	 * exact PTE batch is checked again before the folio is installed, so only
-	 * the allocation loop is left.
-	 */
-	if (vmf->hermit_folio_order) {
-		orders &= BIT(vmf->hermit_folio_order + 1) - 1;
-		orders &= ~(BIT(hermit_policy_medium_min_order()) - 1);
-		order = highest_order(orders);
-		goto hermit_alloc;
-	}
-#endif
 
 	pte = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd,
 				  vmf->address & PMD_MASK, &ptl);
@@ -4693,8 +4669,7 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 	order = highest_order(orders);
 	while (orders) {
 		addr = ALIGN_DOWN(vmf->address, PAGE_SIZE << order);
-		if (swapin_thp_check(vmf, pte + pte_index(addr), 1 << order) ==
-		    SWAPIN_EXTENT_OK)
+		if (swapin_thp_check(vmf, pte + pte_index(addr), 1 << order))
 			break;
 		order = next_order(&orders, order);
 	}
@@ -4703,20 +4678,8 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 
 	order = highest_order(orders);
 
-#ifdef CONFIG_HERMIT
-hermit_alloc:
-#endif
 	/* Try allocating the highest of the remaining orders. */
-#ifdef CONFIG_HERMIT
-	/* A 16-64 KiB swap-in must not stall for synchronous compaction; if the
-	 * folio is unavailable, fall back to the base page instead.
-	 */
-	if (vmf->hermit_folio_order)
-		gfp = (vma_thp_gfp_mask(vma) & ~__GFP_DIRECT_RECLAIM) |
-		      __GFP_NORETRY | __GFP_NOWARN;
-	else
-#endif
-		gfp = vma_thp_gfp_mask(vma);
+	gfp = vma_thp_gfp_mask(vma);
 	while (orders) {
 #ifdef CONFIG_HERMIT
 		unsigned long reserve = READ_ONCE(reserve_gate_pages);
@@ -4739,8 +4702,6 @@ hermit_alloc:
 #ifdef CONFIG_HERMIT
 				if (unlikely(reserve))
 					hermit_residency_count(order, CHARGED);
-				if (vmf->hermit_folio_order)
-					hermit_policy_medium_used(order);
 #endif
 				if (unlikely(explore == (unsigned int)order))
 					joint_explored(folio);
@@ -4753,10 +4714,6 @@ hermit_alloc:
 		order = next_order(&orders, order);
 	}
 
-#ifdef CONFIG_HERMIT
-	if (vmf->hermit_folio_order)
-		hermit_policy_medium_used(0);
-#endif
 fallback:
 	return __alloc_swap_folio(vmf);
 }
@@ -4768,141 +4725,6 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
 
 static DECLARE_WAIT_QUEUE_HEAD(swapcache_wq);
-
-#ifdef CONFIG_HERMIT
-/*
- * MGLRU already records the eviction generation in the swap shadow. Read it
- * before swap-in replaces the shadow, so Hermit needs no per-page ghost table
- * to detect refaults. The caller holds a swap device reference.
- *
- * "Recent" alone means evicted within the last MAX_NR_GENS generations, which
- * is true for nearly every page a scan evicts and reads back; counting those
- * drove st->refault past its gate and disabled prediction. Like
- * lru_gen_refault(), which sets PG_workingset for the swapcache-hit path,
- * require the shadow's workingset bit as well: the page was promoted, i.e.
- * accessed again while resident, before it was evicted. That is a thrashing
- * refault, not a first re-read.
- */
-static bool hermit_shadow_refault(swp_entry_t entry)
-{
-	void *shadow = swap_cache_get_shadow(entry);
-	bool workingset = false;
-
-	return shadow &&
-	       workingset_test_recent(shadow, false, &workingset, false) &&
-	       workingset;
-}
-
-/*
- * Orders alloc_swap_folio() may allocate for this fault. Mirrors its uffd,
- * zswap and THP order filters; extent and PTE checks still run later. Without
- * this, a long stream under a 4 KiB ceiling would leave the batched path for a
- * "large" path that can only read one base page per fault.
- */
-static unsigned long hermit_swapin_orders(struct vm_fault *vmf)
-{
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	struct vm_area_struct *vma = vmf->vma;
-	unsigned long orders;
-
-	if (unlikely(userfaultfd_armed(vma)) || !zswap_never_enabled())
-		return 0;
-	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
-					  BIT(PMD_ORDER + 1) - 1);
-	return thp_vma_suitable_orders(vma, vmf->address, orders);
-#else
-	return 0;
-#endif
-}
-
-/*
- * Highest order up to @top whose aligned range is one contiguous remote extent,
- * or -1 when none is. Runs under the PTE lock once per MEDIUM suggestion: a
- * range that fails here must not be read as a folio at all, because nothing
- * guarantees the neighbouring pages belong to this segment.
- */
-static int hermit_swapin_order_valid(struct vm_fault *vmf, unsigned long orders,
-				     int top, enum swapin_extent *reason)
-{
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	struct mm_struct *mm = vmf->vma->vm_mm;
-	swp_entry_t entry = pte_to_swp_entry(vmf->orig_pte);
-	spinlock_t *ptl;
-	pte_t *pte;
-	unsigned long addr;
-	int order, first;
-	enum swapin_extent result;
-
-	/* Never validate an order the VMA cannot allocate, even when the
-	 * tunable ceiling sits above the legal mask.
-	 */
-	orders &= BIT(top + 1) - 1;
-	orders &= ~(BIT(hermit_policy_medium_min_order()) - 1);
-	if (!orders)
-		return -1;
-	orders = thp_swap_suitable_orders(swp_offset(entry), vmf->address,
-					  orders);
-	if (!orders) {
-		*reason = SWAPIN_EXTENT_ALIGN;
-		return -1;
-	}
-	first = highest_order(orders);
-	order = first;
-	pte = pte_offset_map_lock(mm, vmf->pmd, vmf->address & PMD_MASK, &ptl);
-	if (unlikely(!pte)) {
-		*reason = SWAPIN_EXTENT_SWPBATCH;
-		return -1;
-	}
-	while (orders) {
-		addr = ALIGN_DOWN(vmf->address, PAGE_SIZE << order);
-		result = swapin_thp_check(vmf, pte + pte_index(addr),
-					  1 << order);
-		if (result == SWAPIN_EXTENT_OK)
-			break;
-		if (order == first)
-			*reason = result;
-		order = next_order(&orders, order);
-	}
-	pte_unmap_unlock(pte, ptl);
-	return orders ? order : -1;
-#else
-	return -1;
-#endif
-}
-
-/*
- * Should this fault read one large folio instead of the 4 KiB SG batches? A
- * LARGE suggestion keeps its phase-A behaviour and alloc_swap_folio() validates
- * the extent, so nothing changes for that ablation. A MEDIUM (fit-driven)
- * suggestion is validated here, before any allocation: a misaligned or
- * fragmented extent keeps the SG batches, and the order that is used is stored
- * in @vmf so alloc_swap_folio() neither re-scans nor compacts.
- */
-static bool hermit_swapin_folio(struct vm_fault *vmf)
-{
-	unsigned long orders = hermit_swapin_orders(vmf);
-	enum swapin_extent reason = SWAPIN_EXTENT_NO_ORDER;
-	bool medium = false;
-	int order;
-
-	vmf->hermit_folio_order = 0;
-	if (!(orders & ~(BIT(0) | BIT(1))))
-		return false;
-	order = hermit_policy_swapin_order(vmf, orders, &medium);
-	if (order < 0)
-		return false;
-	if (!medium)
-		return true;
-	order = hermit_swapin_order_valid(vmf, orders, order, &reason);
-	if (order < 0) {
-		/* No legal order covers this range: keep the 4 KiB SG batches. */
-		hermit_policy_medium_extent(reason);
-		return false;
-	}
-	vmf->hermit_folio_order = order;
-	return true;
-}
-#endif
 
 #ifdef CONFIG_HERMIT
 /* swapcache_prepare pins every slot until this fault either publishes
@@ -4974,241 +4796,6 @@ static int hermit_direct_swapin(struct folio *folio, struct hermit_io *io,
 
 	return hermit_swap_read_folio_sync(folio);
 }
-
-/*
- * Map the pages an SG batch read ahead, so the application does not take a
- * minor fault per prefetched page. This repeats what do_swap_page() does for a
- * page found in swapcache, for every page the batch read, and it does it under
- * the PTE lock the demand page already holds: the batch is PMD-contained, so
- * one PTE page covers all of it and the lock is taken once for the whole run.
- *
- * @ptep is the demand PTE, @address its address and @si its pinned swap
- * device. Check each current PTE on that device against its swapcache folio.
- * Local swap offsets can be scattered. The first failed check stops the run,
- * leaving the remaining PTEs for the normal fault path.
- *
- * Returns the number of extra PTEs installed.
- */
-static unsigned int hermit_batch_ptes(struct vm_fault *vmf,
-				      struct swap_info_struct *si, pte_t *ptep,
-				      unsigned long address)
-{
-	struct vm_area_struct *vma = vmf->vma;
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned long end, addr;
-	unsigned int pages, i;
-	struct hermit_adc_interval loop;
-
-	/* The batch never crosses the end of the VMA or of its PMD. */
-	end = pmd_addr_end(address, vma->vm_end);
-	pages = min_t(unsigned int, vmf->hermit_batch_pages,
-		      (end - address) >> PAGE_SHIFT);
-	if (pages < 2 || unlikely(userfaultfd_armed(vma)))
-		return 0;
-	if (!hermit_policy_pte_install(vmf, pages))
-		return 0;
-
-	loop = hermit_adc_begin(ADC_PTEBATCH_INSTALL);
-	for (i = 1; i < pages; i++) {
-		struct folio *folio;
-		swp_entry_t entry;
-		rmap_t rmap_flags = RMAP_NONE;
-		pte_t old, new;
-		bool exclusive;
-		struct page *page;
-
-		old = ptep_get(ptep + i);
-		if (!is_swap_pte(old))
-			break;
-		entry = pte_to_swp_entry(old);
-		if (non_swap_entry(entry) ||
-		    swp_type(entry) != (unsigned int)si->type)
-			break;
-		folio = swap_cache_get_folio(entry);
-		if (!folio)
-			break;
-		/* Same order as do_wp_page(): PTE lock, then a folio trylock.
-		 * Nothing sleeps while the PTE lock is held.
-		 */
-		if (!folio_trylock(folio)) {
-			folio_put(folio);
-			break;
-		}
-		/* The lookup was lockless: reclaim may have removed the folio
-		 * from swapcache (or the slot reused) before we got the lock.
-		 * do_swap_page() rechecks the same thing after folio_lock_or_retry().
-		 */
-		page = &folio->page;
-		addr = address + (unsigned long)i * PAGE_SIZE;
-		/*
-		 * Either VMA read lock stabilizes this range. Use only an
-		 * existing, matching anon rmap: KSM swapin can require a copy
-		 * even for a non-KSM folio with a different root or index.
-		 * A freshly read SG page is not anon yet: do_swap_page() gives
-		 * it a new anon rmap (ksm_might_need_to_copy() needs no copy
-		 * without an anon_vma). That needs the VMA's anon_vma to exist
-		 * already; it does for any VMA that swapped anon pages out.
-		 */
-		if (unlikely(!folio_matches_swap_entry(folio, entry)) ||
-		    folio_order(folio) || !folio_test_uptodate(folio) ||
-		    folio_test_ksm(folio) || PageHWPoison(page) ||
-		    (folio_test_anon(folio) ?
-			     page_address_in_vma(folio, page, vma) != addr :
-			     (!vma->anon_vma ||
-			      folio_test_mappedtodisk(folio)))) {
-			folio_unlock(folio);
-			folio_put(folio);
-			break;
-		}
-		/* A swap PTE must not point at an anon page that is already
-		 * exclusive; do_swap_page() asserts the same invariant.
-		 */
-		BUG_ON(folio_test_anon(folio) && PageAnonExclusive(page));
-		/* Exclusivity is decided exactly as in do_swap_page(): the swap PTE
-		 * says so, unless this backend cannot take concurrent writes under
-		 * writeback (si->flags is set once at swapon time), or we are the
-		 * last user after freeing the swapcache.
-		 */
-		exclusive = pte_swp_exclusive(old);
-		if (exclusive && folio_test_writeback(folio) &&
-		    data_race(si->flags &
-			      SWP_STABLE_WRITES)) /* set at swapon */
-			exclusive = false;
-		arch_swap_restore(folio_swap(entry, folio), folio);
-		swap_free(entry);
-		if (should_try_to_free_swap(folio, vma, vmf->flags))
-			folio_free_swap(folio);
-		add_mm_counter(mm, MM_ANONPAGES, 1);
-		add_mm_counter(mm, MM_SWAPENTS, -1);
-		new = mk_pte(page, vma->vm_page_prot);
-		if (pte_swp_soft_dirty(old))
-			new = pte_mksoft_dirty(new);
-		if (pte_swp_uffd_wp(old))
-			new = pte_mkuffd_wp(new);
-		if (exclusive || folio_ref_count(folio) == 1) {
-			if ((vma->vm_flags & VM_WRITE) &&
-			    !userfaultfd_pte_wp(vma, new) &&
-			    !pte_needs_soft_dirty_wp(vma, new))
-				new = pte_mkwrite(new, vma);
-			rmap_flags |= RMAP_EXCLUSIVE;
-		}
-		/* Let hardware record consumption of the speculative mapping. */
-		new = pte_mkold(new);
-		flush_icache_pages(vma, page, 1);
-		if (folio_test_anon(folio))
-			folio_add_anon_rmap_pte(folio, page, vma, addr,
-						rmap_flags);
-		else
-			folio_add_new_anon_rmap(folio, vma, addr, rmap_flags);
-		set_ptes(mm, addr, ptep + i, new, 1);
-		arch_do_swap_page_nr(mm, vma, addr, new, new, 1);
-		update_mmu_cache_range(vmf, vma, addr, ptep + i, 1);
-		/* The swapcache lookup reference becomes the PTE reference. */
-		folio_unlock(folio);
-	}
-	if (i < pages) {
-		loop.subtype = ADC_PTEBATCH_SKIP;
-		hermit_policy_pte_skipped(pages - i);
-	}
-	hermit_adc_finish(&loop);
-	if (i > 1)
-		hermit_policy_pte_installed(i - 1);
-	return i - 1;
-}
-
-/*
- * Direct-bypass variant of hermit_batch_ptes(): the folios in @db were never
- * exposed to swapcache and arrive locked and exclusive. Under the demand
- * fault's PTE lock, verify each PTE matches its pre-read snapshot and install
- * it directly without swapcache lookup, trylock, or folio_free_swap().
- */
-static unsigned int hermit_batch_ptes_direct(struct vm_fault *vmf, pte_t *ptep,
-					     unsigned long address,
-					     struct hermit_direct_batch *db)
-{
-	struct vm_area_struct *vma = vmf->vma;
-	struct mm_struct *mm = vma->vm_mm;
-	unsigned long end, addr;
-	unsigned int pages, i, mapped;
-	struct hermit_adc_interval loop;
-
-	end = pmd_addr_end(address, vma->vm_end);
-	pages = min_t(unsigned int, db->nr, (end - address) >> PAGE_SHIFT);
-	if (pages < 2 || unlikely(userfaultfd_armed(vma)) || !vma->anon_vma)
-		return 0;
-	if (!hermit_policy_pte_install(vmf, pages))
-		return 0;
-
-	loop = hermit_adc_begin(ADC_PTEBATCH_INSTALL);
-	for (i = 1; i < pages; i++) {
-		struct folio *folio = db->folios[i];
-		swp_entry_t entry = db->entries[i];
-		struct page *page = &folio->page;
-		pte_t old, new;
-
-		if (!db->ok[i])
-			break;
-		old = ptep_get(ptep + i);
-		if (!pte_same(old, db->snapshots[i]))
-			break;
-		if (unlikely(!folio_test_uptodate(folio) || PageHWPoison(page)))
-			break;
-
-		addr = address + (unsigned long)i * PAGE_SIZE;
-		arch_swap_restore(folio_swap(entry, folio), folio);
-		swap_free(entry);
-
-		new = mk_pte(page, vma->vm_page_prot);
-		if (pte_swp_soft_dirty(old))
-			new = pte_mksoft_dirty(new);
-		if (pte_swp_uffd_wp(old))
-			new = pte_mkuffd_wp(new);
-		if ((vma->vm_flags & VM_WRITE) &&
-		    !userfaultfd_pte_wp(vma, new) &&
-		    !pte_needs_soft_dirty_wp(vma, new))
-			new = pte_mkwrite(new, vma);
-		new = pte_mkold(new);
-
-		flush_icache_pages(vma, page, 1);
-		folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
-		set_ptes(mm, addr, ptep + i, new, 1);
-		arch_do_swap_page_nr(mm, vma, addr, new, new, 1);
-		update_mmu_cache_range(vmf, vma, addr, ptep + i, 1);
-		folio_unlock(folio);
-	}
-	mapped = i - 1;
-	if (mapped) {
-		add_mm_counter(mm, MM_ANONPAGES, mapped);
-		add_mm_counter(mm, MM_SWAPENTS, -(long)mapped);
-		hermit_policy_pte_installed(mapped);
-	}
-	if (i < pages) {
-		loop.subtype = ADC_PTEBATCH_SKIP;
-		hermit_policy_pte_skipped(pages - i);
-	}
-	hermit_adc_finish(&loop);
-	db->installed = mapped;
-	return mapped;
-}
-
-static void hermit_direct_batch_finish(struct hermit_direct_batch *db,
-				       struct swap_info_struct *si)
-{
-	unsigned int i;
-
-	if (!db)
-		return;
-	for (i = 1; i < db->nr; i++) {
-		if (i > db->installed) {
-			folio_unlock(db->folios[i]);
-			folio_put(db->folios[i]);
-		}
-		swapcache_clear(si, db->entries[i], 1);
-	}
-	if (db->nr > 1 && waitqueue_active(&swapcache_wq))
-		wake_up(&swapcache_wq);
-	hermit_direct_batch_free(db);
-}
 #endif
 
 /*
@@ -5240,7 +4827,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	pte_t *ptep;
 #ifdef CONFIG_HERMIT
 	struct hermit_io hermit_io = {};
-	struct hermit_direct_batch *hermit_direct_batch = NULL;
 	swp_entry_t hermit_fault_entry;
 	u64 hermit_read_start_ns = 0;
 	u64 hermit_fault_start_ns = ktime_get_mono_fast_ns();
@@ -5248,14 +4834,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	bool retain = false, retained_hit = false;
 	bool hermit_swap_fault = false;
 	bool hermit_major_fault = false;
-	bool hermit_remote_fault = false;
-	bool hermit_prefetch_hit = false;
-	bool hermit_force_base = false;
 	bool write_fault = vmf->flags & FAULT_FLAG_WRITE;
-	u64 hermit_observe_start_ns = READ_ONCE(hermit_pebs_enabled) &&
-						      vmf->hermit_fault_pc ?
-					      ktime_get_ns() :
-					      0;
 #endif
 
 	if (!pte_unmap_same(vmf))
@@ -5325,12 +4904,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 #ifdef CONFIG_HERMIT
 	hermit_swap_fault = true;
 	adc_interval.subtype = ADC_SWAP_MINOR;
-	hermit_remote_fault = hermit_backend_entry_remote(entry);
-	/* A retried fault reuses @vmf; a medium order is validated per attempt and
-	 * the batch page count belongs to this attempt only.
-	 */
-	vmf->hermit_folio_order = 0;
-	vmf->hermit_batch_pages = 0;
 #endif
 
 	folio = hermit_adc_call(ADC_LOOKUP_SWAPCACHE,
@@ -5339,19 +4912,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		swap_update_readahead(folio, vma, vmf->address);
 #ifdef CONFIG_HERMIT
 		hermit_stat_inc(HMT_STAT_HIT_ON_SWAPCACHE);
-		/* The shadow was consumed when this folio was read ahead;
-		 * workingset_refault() then set PG_workingset only for a recent
-		 * refault of a working-set folio, the same rule as
-		 * hermit_shadow_refault() on the direct path.
-		 */
-		if (hermit_remote_fault)
-			vmf->hermit_refault = folio_test_workingset(folio);
-		/* Cost instrumentation: the page was already read, either by this
-		 * fault's own batch or by an earlier policy readahead.
-		 */
-		if (hermit_remote_fault && hermit_swapin_cost_enabled() &&
-		    hermit_policy_prefetch_hit(vma->vm_mm, entry.val))
-			hermit_prefetch_hit = true;
 #endif
 	}
 	swapcache = folio;
@@ -5359,65 +4919,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	if (!folio) {
 		bool synchronous_direct =
 			data_race(si->flags & SWP_SYNCHRONOUS_IO);
-#ifdef CONFIG_HERMIT
-		if (hermit_remote_fault && hmt_ctl_flag(HMT_BPS_SCACHE)) {
-			int mapped = hermit_coalesce(vmf, si, &swapcache_wq);
-
-			if (mapped) {
-				hermit_major_fault = true;
-				adc_interval.subtype = ADC_SWAP_MAJOR;
-				hermit_stat_inc(HMT_STAT_ONDEMAND_SWAPIN);
-				count_vm_event(PGMAJFAULT);
-				count_memcg_event_mm(vma->vm_mm, PGMAJFAULT);
-				hermit_policy_installed(vmf, ALIGN_DOWN(vmf->address,
-						mapped * PAGE_SIZE), mapped, 0);
-				hermit_pebs_fault(vma->vm_mm, vmf->address,
-						vmf->hermit_fault_pc, hermit_observe_start_ns);
-				hermit_pebs_account_swapin(vma->vm_mm, ilog2(mapped));
-				ret = VM_FAULT_MAJOR;
-				goto out;
-			}
-		}
-		/* Before any swap-in path below replaces the shadow. */
-		if (hermit_remote_fault)
-			vmf->hermit_refault = hermit_shadow_refault(entry);
-		/* Long sequential streams keep the legacy large-folio read, which
-		 * needs one WR per contiguous extent; everything else uses 4 KiB
-		 * predicted SG batches. The large path is only taken when this
-		 * VMA can actually allocate a folio larger than 4 KiB.
-		 */
-		if (hermit_remote_fault && hermit_policy_active(vma->vm_mm) &&
-		    hermit_policy_feature(HERMIT_POLICY_SWAPIN) &&
-		    !hermit_adc_call(ADC_POLICY_PLAN,
-				     hermit_swapin_folio(vmf))) {
-			unsigned int hermit_pred = hermit_policy_predict(vmf);
-
-			/*
-			 * Single-page predictions bypass the SG work setup and
-			 * swapcache altogether when direct swap-in is legal.
-			 */
-			if (hermit_pred > 1 ||
-			    !(hmt_ctl_flag(HMT_BPS_SCACHE) &&
-			      hermit_backend_ready() &&
-			      hermit_backend_entry_remote(entry) &&
-			      __swap_count(entry) == 1)) {
-				folio = hermit_adc_call(
-					ADC_PREFETCH,
-					hermit_swapin_pages(
-						entry, GFP_HIGHUSER_MOVABLE,
-						vmf, si, hermit_pred,
-						&hermit_direct_batch));
-				if (hermit_direct_batch) {
-					swapcache = NULL;
-					need_clear_cache = true;
-				} else {
-					swapcache = folio;
-				}
-				goto swapin_allocated;
-			}
-			hermit_force_base = true;
-		}
-#endif
 #ifdef CONFIG_HERMIT
 		/*
 		 * Hermit direct swap-in does not access the native swap device:
@@ -5433,6 +4934,16 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		bool hermit_direct = hmt_ctl_flag(HMT_BPS_SCACHE) &&
 				     hermit_backend_ready() &&
 				     hermit_backend_entry_remote(entry);
+
+		if (hermit_direct && hermit_coalesce(vmf, si, &swapcache_wq)) {
+			hermit_major_fault = true;
+			adc_interval.subtype = ADC_SWAP_MAJOR;
+			hermit_stat_inc(HMT_STAT_ONDEMAND_SWAPIN);
+			count_vm_event(PGMAJFAULT);
+			count_memcg_event_mm(vma->vm_mm, PGMAJFAULT);
+			ret = VM_FAULT_MAJOR;
+			goto out;
+		}
 #endif
 
 		if ((synchronous_direct
@@ -5442,12 +4953,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		     ) &&
 		    __swap_count(entry) == 1) {
 			/* skip swapcache */
-			folio = hermit_adc_call(
-				ADC_ALLOC_PAGE,
-#ifdef CONFIG_HERMIT
-				hermit_force_base ? __alloc_swap_folio(vmf) :
-#endif
-						    alloc_swap_folio(vmf));
+			folio = hermit_adc_call(ADC_ALLOC_PAGE, alloc_swap_folio(vmf));
 			if (folio) {
 				__folio_set_locked(folio);
 				__folio_set_swapbacked(folio);
@@ -5862,30 +5368,6 @@ check_folio:
 #ifdef CONFIG_HERMIT
 	if (unlikely(READ_ONCE(reserve_gate_pages)) && (need_clear_cache || retain))
 		hermit_residency_count(folio_order(folio), INSTALLED);
-	if (hermit_remote_fault) {
-		unsigned int mapped = 0;
-
-		if (static_branch_unlikely(&hermit_adc_key) && !swapcache &&
-		    vmf->hermit_folio_order && nr_pages > 1)
-			adc_interval.subtype = ADC_MEDIUM_SWAPIN;
-		/* PTEBATCH: map what the SG batch read for the addresses after
-		 * this one, under the PTE lock already held.
-		 */
-		if (nr_pages == 1)
-			mapped = hermit_adc_call(
-				ADC_BATCH_SETPTE,
-				hermit_direct_batch ?
-					hermit_batch_ptes_direct(
-						vmf, ptep, address,
-						hermit_direct_batch) :
-					hermit_batch_ptes(vmf, si, ptep,
-							  address));
-		hermit_policy_installed(vmf, address, nr_pages, mapped);
-		hermit_pebs_fault(vma->vm_mm, vmf->address,
-				  vmf->hermit_fault_pc,
-				  hermit_observe_start_ns);
-		hermit_pebs_account_swapin(vma->vm_mm, folio_order(folio));
-	}
 	/*
 	 * Same clock as hermit_fault_start_ns: no new timestamp is taken at fault
 	 * entry, and the interval covers backend read, swapcache work and any
@@ -5898,9 +5380,6 @@ check_folio:
 
 		hermit_swapin_cost_add(folio_order(folio),
 				       installed_ns - hermit_fault_start_ns);
-		if (hermit_prefetch_hit)
-			hermit_swapin_cost_hit(installed_ns -
-					       hermit_fault_start_ns);
 	}
 #endif
 	arch_do_swap_page_nr(vma->vm_mm, vma, address, pte, pte, nr_pages);
@@ -5938,9 +5417,6 @@ out:
 		if (waitqueue_active(&swapcache_wq))
 			wake_up(&swapcache_wq);
 	}
-#ifdef CONFIG_HERMIT
-	hermit_direct_batch_finish(hermit_direct_batch, si);
-#endif
 	if (si)
 		put_swap_device(si);
 #ifdef CONFIG_HERMIT
@@ -5971,9 +5447,6 @@ out_release:
 		if (waitqueue_active(&swapcache_wq))
 			wake_up(&swapcache_wq);
 	}
-#ifdef CONFIG_HERMIT
-	hermit_direct_batch_finish(hermit_direct_batch, si);
-#endif
 	if (si)
 		put_swap_device(si);
 #ifdef CONFIG_HERMIT
@@ -7207,20 +6680,9 @@ unlock:
  * and __folio_lock_or_retry().
  */
 static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
-				    unsigned long address, unsigned int flags,
-				    struct pt_regs *regs)
+				    unsigned long address, unsigned int flags)
 {
 	struct vm_fault vmf = {
-#ifdef CONFIG_HERMIT
-		.hermit_fault_pc =
-			regs && (flags & FAULT_FLAG_USER) &&
-					!(flags & (FAULT_FLAG_REMOTE |
-						   FAULT_FLAG_INSTRUCTION)) &&
-					current->mm == vma->vm_mm &&
-					user_mode(regs) ?
-				instruction_pointer(regs) :
-				0,
-#endif
 		.vma = vma,
 		.address = address & PAGE_MASK,
 		.real_address = address,
@@ -7478,7 +6940,7 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 	if (unlikely(is_vm_hugetlb_page(vma)))
 		ret = hugetlb_fault(vma->vm_mm, vma, address, flags);
 	else
-		ret = __handle_mm_fault(vma, address, flags, regs);
+		ret = __handle_mm_fault(vma, address, flags);
 
 	/*
 	 * Warning: It is no longer safe to dereference vma-> after this point,

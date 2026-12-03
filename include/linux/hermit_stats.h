@@ -53,8 +53,6 @@ static inline bool hermit_swapin_cost_enabled(void)
 }
 
 void hermit_swapin_cost_add(unsigned int order, u64 ns);
-void hermit_swapin_cost_prefetched(unsigned int nr);
-void hermit_swapin_cost_hit(u64 ns);
 void hermit_stats_debugfs_init(struct dentry *root);
 
 #endif

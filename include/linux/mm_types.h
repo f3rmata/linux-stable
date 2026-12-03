@@ -950,7 +950,6 @@ typedef struct {
 
 struct kioctx_table;
 struct iommu_mm_data;
-struct hermit_pebs_state;
 struct mm_struct {
 	struct {
 		/*
@@ -1238,18 +1237,6 @@ struct mm_struct {
 #ifdef CONFIG_MM_ID
 		mm_id_t mm_id;
 #endif /* CONFIG_MM_ID */
-#ifdef CONFIG_HERMIT
-		/*
-		 * PEBS history is owned by the address space, not by a memcg:
-		 * threads share one table, and policy does not need cgroup
-		 * membership. Freed from __mmdrop() after the last mm_count
-		 * reference is gone.
-		 */
-		struct hermit_pebs_state *hermit_pebs;
-		struct hermit_policy_state *hermit_policy;
-		atomic64_t hermit_vma_generation;
-		bool hermit_pebs_enabled;
-#endif
 	} __randomize_layout;
 
 	/*

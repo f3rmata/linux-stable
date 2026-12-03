@@ -83,8 +83,6 @@
 
 #ifdef CONFIG_HERMIT
 #include <linux/hermit.h>
-#include <linux/hermit_policy.h>
-#include <linux/hermit_pebs.h>
 #include <linux/hermit_reclaim.h>
 #include <linux/hermit_stats.h>
 #endif
@@ -1361,17 +1359,6 @@ static unsigned long mem_cgroup_margin(struct mem_cgroup *memcg)
 static struct hmt_reclaim_watermarks
 hermit_reclaim_watermarks(struct mem_cgroup *memcg)
 {
-	/* Opt-in only (policy_features RESERVE): replacing the configured
-	 * headroom silently changed the reclaim experiment under policy.
-	 */
-	if (hermit_policy_reserve_mode()) {
-		unsigned long reserve = hermit_policy_reserve(memcg);
-
-		return (struct hmt_reclaim_watermarks){
-			.low = reserve / 2,
-			.high = reserve,
-		};
-	}
 	return hmt_reclaim_watermarks(
 		hmt_ctl_var(HMT_RECLAIM_HEADROOM_PAGES),
 		hmt_ctl_var(HMT_RECLAIM_STOP_HEADROOM_PAGES),
@@ -1457,9 +1444,6 @@ static void hermit_schedule_reclaim(struct mem_cgroup *memcg)
 		return;
 
 	nr_workers = hermit_reclaim_nr_workers();
-	/* A small reserve must not launch one minimum-size scan per CPU. */
-	if (hermit_policy_reserve_mode())
-		nr_workers = 1;
 	for (i = 0; i < nr_workers; i++) {
 		struct hmt_reclaim_work *hwork = &memcg->hermit_reclaim_work[i];
 

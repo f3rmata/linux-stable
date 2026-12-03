@@ -61,9 +61,6 @@
 #include <linux/parser.h>
 #ifdef CONFIG_HERMIT
 #include <linux/hermit_stats.h>
-#include <linux/hermit_backend.h>
-#include <linux/hermit_policy.h>
-#include <linux/hermit_split.h>
 #endif
 
 #include <asm/tlbflush.h>
@@ -1120,66 +1117,13 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return !data_race(folio_swap_flags(folio) & SWP_FS_OPS);
 }
 
-#ifdef CONFIG_HERMIT
-static unsigned int hermit_reclaim_batch_finish(struct hermit_batch *batch,
-						struct scan_control *sc,
-						struct reclaim_stat *stat,
-						struct list_head *ret_folios,
-						struct folio_batch *free_folios)
-{
-	unsigned int i, reclaimed = 0;
-
-	if (!batch->nr)
-		return 0;
-	/* Assign the new remote extent in virtual-address order so subsequent
-	 * sequential reads can combine adjacent selected pages without padding.
-	 */
-	for (i = 1; i < batch->nr; i++) {
-		unsigned int j = i;
-
-		while (j && batch->addresses[j] < batch->addresses[j - 1]) {
-			swap(batch->addresses[j], batch->addresses[j - 1]);
-			swap(batch->entries[j], batch->entries[j - 1]);
-			swap(batch->folios[j], batch->folios[j - 1]);
-			j--;
-		}
-	}
-	if (hermit_policy_feature(HERMIT_POLICY_SLOTRUN))
-		hermit_adc_call(ADC_SLOTRUN, hermit_policy_slotrun(batch));
-	hermit_swap_write_batch(batch);
-	for (i = 0; i < batch->nr; i++) {
-		struct folio *f = batch->folios[i];
-
-		if (!batch->status[i])
-			stat->nr_pageout++;
-		if (!folio_test_dirty(f) &&
-		    __remove_mapping(folio_mapping(f), f, true,
-				     sc->target_mem_cgroup)) {
-			folio_unlock(f);
-			reclaimed++;
-			if (!folio_batch_add(free_folios, f)) {
-				mem_cgroup_uncharge_folios(free_folios);
-				try_to_unmap_flush();
-				free_unref_folios(free_folios);
-			}
-		} else {
-			folio_unlock(f);
-			list_add(&f->lru, ret_folios);
-		}
-	}
-	batch->nr = 0;
-	return reclaimed;
-}
-#endif
-
 /*
  * shrink_folio_list() returns the number of reclaimed pages
  */
 static unsigned int
 shrink_folio_list(struct list_head *folio_list, struct pglist_data *pgdat,
 		  struct scan_control *sc, struct reclaim_stat *stat,
-		  bool ignore_references, struct mem_cgroup *memcg,
-		  bool lru_gen_reclaim)
+		  bool ignore_references, struct mem_cgroup *memcg)
 {
 	HERMIT_ADC_SCOPE(ADC_PAGE_RECLAIM);
 	struct folio_batch free_folios;
@@ -1189,10 +1133,6 @@ shrink_folio_list(struct list_head *folio_list, struct pglist_data *pgdat,
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
 	struct swap_iocb *plug = NULL;
-#ifdef CONFIG_HERMIT
-	struct hermit_batch hbatch = {};
-	struct hermit_reclaim_hint batch_hint = {};
-#endif
 
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
@@ -1207,9 +1147,6 @@ retry:
 		bool dirty, writeback;
 		unsigned int nr_pages;
 		int transfer_order = -1;
-#ifdef CONFIG_HERMIT
-		struct hermit_reclaim_hint hint = {};
-#endif
 
 		cond_resched();
 
@@ -1363,18 +1300,6 @@ retry:
 				ADC_PG_CHECK_REF,
 				folio_check_references(folio, sc));
 
-#ifdef CONFIG_HERMIT
-		if (lru_gen_reclaim &&
-		    unlikely(hermit_policy_feature(HERMIT_POLICY_SPLIT_OBS))) {
-			bool kept = references == FOLIOREF_ACTIVATE ||
-				    references == FOLIOREF_KEEP;
-
-			hermit_split_observe_folio(folio,
-						   kept ? HERMIT_OBS_KEPT :
-							  HERMIT_OBS_RECLAIM);
-		}
-#endif
-
 		switch (references) {
 		case FOLIOREF_ACTIVATE:
 			goto activate_locked;
@@ -1401,25 +1326,6 @@ retry:
 		 * Try to allocate it some swap space here.
 		 * Lazyfree folio could be freed directly
 		 */
-#ifdef CONFIG_HERMIT
-		/*
-		 * PEBS-guided split (HERMIT_POLICY_SPLIT): MGLRU selected this folio
-		 * from the oldest generation; if PEBS shows only an aligned subrange
-		 * of it is hot, split it down to that sub-order so the cold remainder
-		 * is evicted at a small granularity instead of being kept whole. The
-		 * folio lock is held, and the split needs it not to be in swapcache,
-		 * so this runs before the swap allocation below.
-		 */
-		if (lru_gen_reclaim &&
-		    hermit_split_try(folio, folio_list, memcg)) {
-			unsigned int split_nr = folio_nr_pages(folio);
-
-			/* The tail folios are accounted when they are dequeued. */
-			if (split_nr < nr_pages)
-				sc->nr_scanned -= nr_pages - split_nr;
-			nr_pages = split_nr;
-		}
-#endif
 		if (folio_test_anon(folio) && folio_test_swapbacked(folio)) {
 			if (!folio_test_swapcache(folio)) {
 				if (!(sc->gfp_mask & __GFP_IO))
@@ -1528,10 +1434,6 @@ retry:
 			if (folio_test_large(folio))
 				flags |= TTU_SYNC;
 
-#ifdef CONFIG_HERMIT
-			if (lru_gen_reclaim)
-				hermit_policy_eviction(folio, &hint);
-#endif
 			transfer_order = hermit_swapout_order(folio);
 			hermit_adc_call(ADC_TRY_TO_UNMAP,
 					try_to_unmap(folio, flags));
@@ -1598,37 +1500,6 @@ retry:
 			 */
 			hermit_adc_call(ADC_TLB_FLUSH_DIRTY,
 					try_to_unmap_flush_dirty());
-#ifdef CONFIG_HERMIT
-			if (hint.owner && !folio_test_large(folio) &&
-			    hermit_policy_feature(HERMIT_POLICY_BATCH) &&
-			    folio_test_swapcache(folio) &&
-			    is_page_cache_freeable(folio) &&
-			    hermit_backend_ready()) {
-				if (hbatch.nr &&
-				    (hbatch.nr == HERMIT_BATCH_MAX ||
-				     hint.owner != batch_hint.owner ||
-				     hint.generation != batch_hint.generation ||
-				     hint.start != batch_hint.start ||
-				     hint.end != batch_hint.end ||
-				     swp_type(folio->swap) !=
-					     swp_type(hbatch.entries[0])))
-					nr_reclaimed +=
-						hermit_reclaim_batch_finish(
-							&hbatch, sc, stat,
-							&ret_folios,
-							&free_folios);
-				if (folio_clear_dirty_for_io(folio)) {
-					batch_hint = hint;
-					hbatch.folios[hbatch.nr] = folio;
-					hbatch.addresses[hbatch.nr] =
-						hint.address;
-					hbatch.entries[hbatch.nr++] =
-						folio->swap;
-					folio_set_reclaim(folio);
-					continue;
-				}
-			}
-#endif
 			switch (pageout(folio, mapping, &plug, folio_list,
 					transfer_order)) {
 			case PAGE_KEEP:
@@ -1778,10 +1649,6 @@ keep:
 					folio_test_unevictable(folio),
 				folio);
 	}
-#ifdef CONFIG_HERMIT
-	nr_reclaimed += hermit_reclaim_batch_finish(&hbatch, sc, stat,
-						    &ret_folios, &free_folios);
-#endif
 	/* 'folio_list' is always empty here */
 
 	/* Migrate folios selected for demotion */
@@ -1865,7 +1732,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	 */
 	noreclaim_flag = memalloc_noreclaim_save();
 	nr_reclaimed = shrink_folio_list(&clean_folios, zone->zone_pgdat, &sc,
-					 &stat, true, NULL, false);
+					 &stat, true, NULL);
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	list_splice(&clean_folios, folio_list);
@@ -2241,7 +2108,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		return 0;
 
 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
-					 lruvec_memcg(lruvec), false);
+					 lruvec_memcg(lruvec));
 
 	spin_lock_irq(&lruvec->lru_lock);
 	move_folios_to_lru(lruvec, &folio_list);
@@ -2423,7 +2290,7 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 	};
 
 	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &stat, true,
-					 NULL, false);
+					 NULL);
 	while (!list_empty(folio_list)) {
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
@@ -3750,13 +3617,6 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	DEFINE_MAX_SEQ(walk->lruvec);
 	int gen = lru_gen_from_seq(max_seq);
 	pmd_t pmdval;
-#ifdef CONFIG_HERMIT
-	struct {
-		unsigned long addr;
-		unsigned int order;
-	} obs[8];
-	unsigned int nr_obs = 0;
-#endif
 
 	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval,
 				       &ptl);
@@ -3802,23 +3662,6 @@ restart:
 
 			last = folio;
 			dirty = false;
-#ifdef CONFIG_HERMIT
-			if (unlikely(hermit_policy_feature(
-				    HERMIT_POLICY_SPLIT_OBS)) &&
-			    folio_test_large(folio) && folio_test_anon(folio) &&
-			    !folio_test_ksm(folio) &&
-			    nr_obs < ARRAY_SIZE(obs)) {
-				unsigned int order = folio_order(folio);
-				unsigned long faddr =
-					ALIGN_DOWN(addr, PAGE_SIZE << order);
-
-				if (!nr_obs || obs[nr_obs - 1].addr != faddr) {
-					obs[nr_obs].addr = faddr;
-					obs[nr_obs].order = order;
-					nr_obs++;
-				}
-			}
-#endif
 		}
 
 		if (pte_dirty(ptent))
@@ -3837,12 +3680,6 @@ restart:
 
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(pte, ptl);
-
-#ifdef CONFIG_HERMIT
-	for (i = 0; i < nr_obs; i++)
-		hermit_split_observe_addr(args->mm, obs[i].addr, obs[i].order,
-					  HERMIT_OBS_AGED);
-#endif
 
 	return suitable_to_scan(total, young);
 }
@@ -3980,17 +3817,9 @@ restart:
 
 			walk->mm_stats[MM_LEAF_TOTAL]++;
 
-			if (pfn != -1) {
-#ifdef CONFIG_HERMIT
-				if (unlikely(hermit_policy_feature(
-					    HERMIT_POLICY_SPLIT_OBS)))
-					hermit_split_observe_addr(
-						args->mm, addr, PMD_ORDER,
-						HERMIT_OBS_AGED);
-#endif
+			if (pfn != -1)
 				walk_pmd_range_locked(pud, addr, vma, args,
 						      bitmap, &first);
-			}
 			continue;
 		}
 
@@ -5049,12 +4878,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	if (list_empty(&list))
 		return scanned;
 retry:
-	/* Isolation clears the folio generation bits. Carry the origin explicitly;
-	 * generic reclaim and ignore_references callers are not MGLRU candidates.
-	 * shrink_folio_list() still performs its normal reference check.
-	 */
-	reclaimed =
-		shrink_folio_list(&list, pgdat, sc, &stat, false, memcg, true);
+	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false, memcg);
 	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
 	sc->nr_reclaimed += reclaimed;
 	trace_mm_vmscan_lru_shrink_inactive(

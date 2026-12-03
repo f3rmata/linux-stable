@@ -10,15 +10,13 @@
 /* ADC phase boundaries, using the monotonic clock across sleep and migration. */
 enum hermit_adc_stage {
 	ADC_USER_ADDR_FAULT, ADC_TOTAL_PF, ADC_LOOKUP_SWAPCACHE, ADC_ALLOC_PAGE,
-	ADC_CGROUP_ACCOUNT, ADC_DEDUP_SWAPIN, ADC_PREFETCH, ADC_LOCK_FOLIO,
-	ADC_LOCK_GET_PTE, ADC_SETPTE, ADC_BATCH_SETPTE, ADC_PAGE_RECLAIM,
+	ADC_CGROUP_ACCOUNT, ADC_DEDUP_SWAPIN, ADC_LOCK_FOLIO,
+	ADC_LOCK_GET_PTE, ADC_SETPTE, ADC_PAGE_RECLAIM,
 	ADC_PG_CHECK_REF, ADC_ALLOC_SWAP_SLOT, ADC_TRY_TO_UNMAP, ADC_TLB_FLUSH_DIRTY,
 	ADC_READ_SYNC, ADC_READ_SUBMIT, ADC_POLL_LOAD, ADC_WRITE_PAGE,
 	ADC_BATCH_READ_SUBMIT, ADC_BATCH_READ_POLL, ADC_BATCH_WRITE_SUBMIT,
 	ADC_BATCH_WRITE_POLL, ADC_READ_CACHE_ASYNC, ADC_ADD_TO_SWAPCACHE,
-	ADC_SG_PTE_SCAN, ADC_SG_FINISH, ADC_POLICY_PLAN, ADC_SWAP_MAJOR,
-	ADC_SWAP_MINOR, ADC_MEDIUM_SWAPIN, ADC_PTEBATCH_INSTALL, ADC_PTEBATCH_SKIP,
-	ADC_SLOTRUN, ADC_STAGE_NR
+	ADC_SWAP_MAJOR, ADC_SWAP_MINOR, ADC_STAGE_NR
 };
 
 DECLARE_STATIC_KEY_FALSE(hermit_adc_key);
@@ -71,9 +69,6 @@ static inline void hermit_adc_finish(struct hermit_adc_interval *interval)
 	hermit_adc_record(interval->stage, ns, ticks);
 	if (interval->subtype != ADC_STAGE_NR)
 		hermit_adc_record(interval->subtype, ns, ticks);
-	/* Successful MEDIUM installs are also major swap faults. */
-	if (interval->subtype == ADC_MEDIUM_SWAPIN)
-		hermit_adc_record(ADC_SWAP_MAJOR, ns, ticks);
 }
 
 /* Each invocation owns its timestamp, including nested or concurrent faults. */

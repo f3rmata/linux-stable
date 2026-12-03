@@ -2,9 +2,6 @@
 #include <linux/debugfs.h>
 #include <linux/hermit.h>
 #include <linux/hermit_backend.h>
-#include <linux/hermit_pebs.h>
-#include <linux/hermit_policy.h>
-#include <linux/hermit_split.h>
 #include <linux/hermit_stats.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -50,9 +47,6 @@ static int __init hermit_init(void)
 		HMT_DEFAULT_RECLAIM_HEADROOM_PAGES;
 #endif
 	hermit_backend_debugfs_init(root);
-	hermit_pebs_debugfs_init(root);
-	hermit_policy_debugfs_init(root);
-	hermit_split_debugfs_init(root);
 	hermit_stats_debugfs_init(root);
 	return 0;
 }

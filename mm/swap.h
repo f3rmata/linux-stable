@@ -195,22 +195,6 @@ static inline void swap_read_unplug(struct swap_iocb *plug)
 		__swap_read_unplug(plug);
 }
 #ifdef CONFIG_HERMIT
-#include <linux/hermit_backend.h>
-struct hermit_direct_batch {
-	struct folio *folios[HERMIT_SWAPIN_MAX];
-	swp_entry_t entries[HERMIT_SWAPIN_MAX];
-	pte_t snapshots[HERMIT_SWAPIN_MAX];
-	bool ok[HERMIT_SWAPIN_MAX];
-	unsigned int nr;
-	unsigned int installed;
-};
-void hermit_swap_write_batch(struct hermit_batch *batch);
-struct folio *hermit_swapin_pages(swp_entry_t entry, gfp_t gfp,
-				  struct vm_fault *vmf,
-				  struct swap_info_struct *si,
-				  unsigned int predicted,
-				  struct hermit_direct_batch **direct_out);
-void hermit_direct_batch_free(struct hermit_direct_batch *db);
 int hermit_swapout_order(struct folio *folio);
 struct hermit_io;
 int hermit_swap_read_folio_async(struct folio *folio, struct hermit_io *io,

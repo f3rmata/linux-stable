@@ -1469,7 +1469,6 @@ out:
 struct target_candidate {
 	struct mm_struct *mm;
 	unsigned long addr;
-	enum targeted_source source;
 	u64 generation;
 };
 
@@ -1485,17 +1484,16 @@ static DEFINE_SPINLOCK(target_lock);
 static DEFINE_MUTEX(target_worker_lock);
 static DECLARE_WAIT_QUEUE_HEAD(target_wait);
 unsigned int targeted_mode __read_mostly;
-unsigned int targeted_min_subpages __read_mostly = 1;
 static unsigned int target_max_swap __read_mostly;
 static u32 target_stable_ms __read_mostly = 1000;
 
 enum target_event {
-	ENQUEUED_FAULT, ENQUEUED_PEBS, DEDUP, CAP_R, TRYLOCK, ATTEMPT,
+	ENQUEUED_FAULT, DEDUP, CAP_R, TRYLOCK, ATTEMPT,
 	SUCCESS, FAIL_SWAP, FAIL_OTHER, FULL, EXIT_SKIP, STALE, FINISHED,
 	CAP_SKIP, R_SKIP, BAD_VMA, CAP_DEBOUNCE, NR_TARGET_EVENTS
 };
 static const char *const target_names[] = {
-	"enqueued_fault", "enqueued_pebs", "dedup_skip", "cap_r_skip", "trylock_skip",
+	"enqueued_fault", "dedup_skip", "cap_r_skip", "trylock_skip",
 	"scan_attempts", "scan_succeeded", "scan_fail_swap", "scan_fail_other",
 	"queue_full", "exit_skip", "stale_mode", "finished", "cap_skip",
 	"headroom_skip", "vma_skip", "cap_debounce_skip"
@@ -1543,15 +1541,15 @@ out:
 	return ok;
 }
 
-void targeted_offer(struct mm_struct *mm, unsigned long addr, enum targeted_source source)
+void targeted_offer(struct mm_struct *mm, unsigned long addr)
 {
 	unsigned int i, slot;
 
-	if (!targeted_enabled(source) || !target_allowed(mm, false))
+	if (!targeted_enabled() || !target_allowed(mm, false))
 		return;
 	addr &= HPAGE_PMD_MASK;
 	spin_lock(&target_lock);
-	if (!targeted_enabled(source))
+	if (!targeted_enabled())
 		goto unlock;
 	for (i = 0; i < queue_len; i++) {
 		slot = (queue_head + i) % TARGET_QUEUE_SIZE;
@@ -1572,8 +1570,8 @@ void targeted_offer(struct mm_struct *mm, unsigned long addr, enum targeted_sour
 	recent_pos = (recent_pos + 1) % ARRAY_SIZE(recent);
 	slot = (queue_head + queue_len++) % TARGET_QUEUE_SIZE;
 	mmgrab(mm);
-	target_queue[slot] = (struct target_candidate){ mm, addr, source, target_generation };
-	atomic64_inc(&target_stats[source == TARGET_FAULT ? ENQUEUED_FAULT : ENQUEUED_PEBS]);
+	target_queue[slot] = (struct target_candidate){ mm, addr, target_generation };
+	atomic64_inc(&target_stats[ENQUEUED_FAULT]);
 	spin_unlock(&target_lock);
 	wake_up(&target_wait);
 	return;
@@ -1592,7 +1590,7 @@ static void target_process(struct target_candidate *c)
 	bool locked = true;
 	int result;
 
-	if (c->generation != target_generation || !targeted_enabled(c->source)) {
+	if (c->generation != target_generation || !targeted_enabled()) {
 		atomic64_inc(&target_stats[STALE]);
 		return;
 	}
@@ -1648,7 +1646,7 @@ static int target_knob_set(void *data, u64 value)
 	unsigned int *knob = data;
 
 	if (knob == &targeted_mode) {
-		if (value > 3)
+		if (value > 1)
 			return -EINVAL;
 		mutex_lock(&target_worker_lock);
 		spin_lock(&target_lock);
@@ -1660,7 +1658,7 @@ static int target_knob_set(void *data, u64 value)
 		spin_unlock(&target_lock);
 		mutex_unlock(&target_worker_lock);
 	} else {
-		if (knob == &target_max_swap ? value > 16 : (!value || value > HPAGE_PMD_NR))
+		if (value > 16)
 			return -EINVAL;
 		WRITE_ONCE(*knob, value);
 	}
@@ -1709,11 +1707,10 @@ void targeted_init(struct dentry *root)
 		pr_err("failed to start hermit_collapsed\n");
 		return;
 	}
-	WRITE_ONCE(targeted_mode, TARGET_FAULT);
+	WRITE_ONCE(targeted_mode, 1);
 	debugfs_create_u32("targeted_collapse_cap9_stable_ms", 0600, root, &target_stable_ms);
 	debugfs_create_file("targeted_collapse_mode", 0600, root, &targeted_mode, &target_knob_fops);
 	debugfs_create_file("targeted_collapse_max_swap", 0600, root, &target_max_swap, &target_knob_fops);
-	debugfs_create_file("targeted_collapse_pebs_min_subpages", 0600, root, &targeted_min_subpages, &target_knob_fops);
 	debugfs_create_file("targeted_collapse_stats", 0600, root, NULL, &target_rw_stats);
 }
 #endif

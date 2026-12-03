@@ -1395,8 +1395,7 @@ config HERMIT
 	help
 	  Enable the Hermit remote-memory swap backend, reclaim controls and
 	  profiling ABI. Hermit backends are supplied by external modules.
-	  PEBS policy is per-mm and does not require MEMCG; when MEMCG is
-	  enabled, the optional memory.max-driven proactive reclaim is built.
+	  With MEMCG, Hermit also supports memory.max-driven proactive reclaim.
 
 source "mm/damon/Kconfig"
 

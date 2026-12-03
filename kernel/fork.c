@@ -43,10 +43,6 @@
 #include <linux/mmu_notifier.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
-#ifdef CONFIG_HERMIT
-#include <linux/hermit_pebs.h>
-#include <linux/hermit_policy.h>
-#endif
 #include <linux/mm_inline.h>
 #include <linux/memblock.h>
 #include <linux/nsproxy.h>
@@ -703,11 +699,6 @@ void __mmdrop(struct mm_struct *mm)
 	mm_pasid_drop(mm);
 	mm_destroy_cid(mm);
 	percpu_counter_destroy_many(mm->rss_stat, NR_MM_COUNTERS);
-#ifdef CONFIG_HERMIT
-	/* Last mm_count reference: no policy lookup can still hold mmgrab. */
-	hermit_pebs_mm_exit(mm);
-	hermit_policy_mm_exit(mm);
-#endif
 
 	free_mm(mm);
 }
@@ -1065,12 +1056,6 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
 	mm_pgtables_bytes_init(mm);
 	mm->map_count = 0;
 	mm->locked_vm = 0;
-#ifdef CONFIG_HERMIT
-	mm->hermit_pebs = NULL;
-	mm->hermit_policy = NULL;
-	atomic64_set(&mm->hermit_vma_generation, 1);
-	mm->hermit_pebs_enabled = false;
-#endif
 	atomic64_set(&mm->pinned_vm, 0);
 	memset(&mm->rss_stat, 0, sizeof(mm->rss_stat));
 	spin_lock_init(&mm->page_table_lock);

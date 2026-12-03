@@ -82,7 +82,7 @@ static int knob_set(void *data, u64 value)
 {
 	u32 *knob = data;
 
-	if ((knob == &coalesce_mode && value > 2) ||
+	if ((knob == &coalesce_mode && value > 1) ||
 	    (knob == &coalesce_max_order && value != 2 && value != 4 && value != 9) ||
 	    (knob == &stride_min_run && (value < 2 || value > HPAGE_PMD_NR)) ||
 	    (knob == &stride_max_gap && (!value || value > HPAGE_PMD_NR)))
@@ -135,8 +135,8 @@ static bool sequential(struct vm_fault *vmf)
 	s->last = addr;
 	match = s->run == min_run;
 	put_cpu_ptr(s);
-	if (match && crossed && targeted_enabled(TARGET_FAULT))
-		targeted_offer(vmf->vma->vm_mm, prev, TARGET_FAULT);
+	if (match && crossed)
+		targeted_offer(vmf->vma->vm_mm, prev);
 	return match;
 }
 
@@ -529,7 +529,7 @@ int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
 	struct mem_cgroup *cg;
 	swp_entry_t e = pte_to_swp_entry(vmf->orig_pte);
 
-	if ((!mode && !targeted_enabled(TARGET_FAULT)) ||
+	if ((!mode && !targeted_enabled()) ||
 	    (vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_UNSHARE)) ||
 	    !vma_is_anonymous(vma) || (vma->vm_flags & (VM_SHARED | VM_LOCKED_MASK |
 	    VM_SPECIAL | VM_MERGEABLE | VM_DROPPABLE | VM_HUGETLB)) ||
@@ -537,10 +537,8 @@ int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
 	    mem_cgroup_disabled() || !cgroup_subsys_on_dfl(memory_cgrp_subsys) ||
 	    !pte_swp_exclusive(vmf->orig_pte))
 		return 0;
-	if ((mode == 1 || targeted_enabled(TARGET_FAULT)) &&
-	    !sequential(vmf) && mode == 1)
-		return 0;
-	if (!mode)
+	/* A sequential boundary can still queue a PMD with Route A off. */
+	if (!sequential(vmf) || !mode)
 		return 0;
 	/* Preserve the native extent fast path and its B1 retention. */
 	if (hermit_backend_entry_order(e) > 0)

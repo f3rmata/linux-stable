@@ -24,15 +24,9 @@ static struct hermit_time_stat hermit_latencies[HMT_LAT_NR];
 /*
  * Swap-in cost, per folio order. count/total_ns cover the interval from
  * do_swap_page() entry to the installed PTE, so they include the backend read,
- * the swapcache work and everything the fault waits on. The prefetch counters
- * tie those costs to policy readahead: pages read speculatively by
- * hermit_swapin_pages() and later demand faults that found them in swapcache
- * instead of paying a backend read.
+ * the swapcache work and everything the fault waits on.
  */
 static struct hermit_time_stat hermit_swapin_cost[HERMIT_COST_ORDERS];
-static atomic64_t hermit_prefetched_pages;
-static atomic64_t hermit_prefetch_hits;
-static atomic64_t hermit_prefetch_hit_ns;
 
 DEFINE_STATIC_KEY_FALSE(hermit_cost_key);
 
@@ -42,17 +36,6 @@ void hermit_swapin_cost_add(unsigned int order, u64 ns)
 		return;
 	atomic64_add(ns, &hermit_swapin_cost[order].total_ns);
 	atomic64_inc(&hermit_swapin_cost[order].count);
-}
-
-void hermit_swapin_cost_prefetched(unsigned int nr)
-{
-	atomic64_add(nr, &hermit_prefetched_pages);
-}
-
-void hermit_swapin_cost_hit(u64 ns)
-{
-	atomic64_add(ns, &hermit_prefetch_hit_ns);
-	atomic64_inc(&hermit_prefetch_hits);
 }
 
 static const char * const hermit_counter_names[HMT_STAT_NR] = {
@@ -104,9 +87,6 @@ void hermit_stats_reset(void)
 		atomic64_set(&hermit_swapin_cost[i].total_ns, 0);
 		atomic64_set(&hermit_swapin_cost[i].count, 0);
 	}
-	atomic64_set(&hermit_prefetched_pages, 0);
-	atomic64_set(&hermit_prefetch_hits, 0);
-	atomic64_set(&hermit_prefetch_hit_ns, 0);
 }
 
 void hermit_stats_report(void)
@@ -164,12 +144,6 @@ static int hermit_cost_stats_show(struct seq_file *m, void *unused)
 		seq_printf(m, "order%u_ns %lld\n", order,
 			   atomic64_read(&hermit_swapin_cost[order].total_ns));
 	}
-	seq_printf(m, "prefetched_4k %lld\n",
-		   atomic64_read(&hermit_prefetched_pages));
-	seq_printf(m, "prefetch_hit_faults %lld\n",
-		   atomic64_read(&hermit_prefetch_hits));
-	seq_printf(m, "prefetch_hit_ns %lld\n",
-		   atomic64_read(&hermit_prefetch_hit_ns));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(hermit_cost_stats);
@@ -220,14 +194,12 @@ void hermit_adc_record(enum hermit_adc_stage stage, u64 ns, u64 ticks)
 
 static const char * const adc_names[] = {
 	"user_addr_fault", "do_swap_page", "lookup_swapcache", "alloc_page",
-	"cgroup_account", "dedup_swapin", "policy_prefetch", "lock_folio",
-	"lock_get_pte", "set_pte", "batch_set_pte", "reclaim_folio_list",
+	"cgroup_account", "dedup_swapin", "lock_folio",
+	"lock_get_pte", "set_pte", "reclaim_folio_list",
 	"check_references", "alloc_swap_slot", "try_to_unmap", "tlb_flush_dirty",
 	"backend_read_sync", "backend_read_submit", "backend_poll_load", "backend_write",
 	"batch_read_submit", "batch_read_poll", "batch_write_submit", "batch_write_poll",
-	"read_cache_async", "add_to_swapcache", "sg_pte_scan", "sg_finish",
-	"policy_plan", "swap_major", "swap_minor",
-	"medium_swapin", "ptebatch_install", "ptebatch_skip", "slotrun",
+	"read_cache_async", "add_to_swapcache", "swap_major", "swap_minor",
 };
 static_assert(ARRAY_SIZE(adc_names) == ADC_STAGE_NR);
 

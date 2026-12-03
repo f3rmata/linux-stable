@@ -623,12 +623,6 @@ static inline bool fault_flag_allow_retry_first(enum fault_flag flags)
  * pgoff should be used in favour of virtual_address, if possible.
  */
 struct vm_fault {
-#ifdef CONFIG_HERMIT
-	unsigned long hermit_fault_pc;
-	bool hermit_refault;		/* MGLRU: recent refault of a working-set page */
-	unsigned int hermit_batch_pages;	/* pages hermit_swapin_pages() read */
-	int hermit_folio_order;		/* MEDIUM: validated folio order, 0 = none */
-#endif
 	const struct {
 		struct vm_area_struct *vma;	/* Target VMA */
 		gfp_t gfp_mask;			/* gfp mask to be used for allocations */
