@@ -19,6 +19,7 @@
 #include <linux/local_lock.h>
 #include <linux/refcount.h>
 #include "hermit_retain.h"
+#include "hermit_coalesce.h"
 
 static const struct hermit_backend_ops __rcu *hermit_backend_ops;
 static DEFINE_MUTEX(hermit_backend_lock);
@@ -292,6 +293,10 @@ int hermit_backend_submit_batch(struct hermit_batch *batch)
 	for (i = 0; i < batch->nr; i++) {
 		struct hermit_io io = { .entry = batch->entries[i] };
 
+		if (batch->subpages[i] >= folio_nr_pages(batch->folios[i])) {
+			ret = -EINVAL;
+			goto out;
+		}
 		ret = hermit_io_offset(&io, batch->write);
 		if (ret)
 			goto out;
@@ -1081,6 +1086,7 @@ void hermit_retain_init(struct dentry *root)
 int hermit_backend_debugfs_init(struct dentry *root)
 {
 	hermit_retain_init(root);
+	hermit_coalesce_init(root);
 	debugfs_create_file("remote_order_mask", 0600, root, NULL,
 			    &hermit_order_mask_fops);
 	debugfs_create_file("effective_order_mask", 0400, root, NULL,

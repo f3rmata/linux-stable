@@ -531,6 +531,7 @@ struct joint_state {
 	/* One atomic addition per harvest. Subtract snapshots before decoding. */
 	atomic64_t packed[10], activity, explorations, hits;
 	u64 previous[10], previous_activity;
+	u64 cap9_since_ns;
 	unsigned long next, last_max;
 	atomic_t updating;
 	int rho[10];
@@ -3908,6 +3909,7 @@ static struct mem_cgroup *mem_cgroup_alloc(struct mem_cgroup *parent)
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 	memcg->hermit_order_cap = 9;
+	memcg->vmstats->joint.cap9_since_ns = ktime_get_ns();
 	memcg->vmstats->joint.next = jiffies + msecs_to_jiffies(250);
 	memset(memcg->vmstats->joint.rho, -1, sizeof(memcg->vmstats->joint.rho));
 #endif
@@ -5010,6 +5012,14 @@ bool hermit_reserve_reject(struct mm_struct *mm, swp_entry_t entry,
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 unsigned int joint_ctl_enable;
 
+u64 joint_cap9_since_ns(struct mem_cgroup *memcg)
+{
+	u64 since = smp_load_acquire(&memcg->vmstats->joint.cap9_since_ns);
+	u64 enabled = smp_load_acquire(&joint_enabled_since_ns);
+
+	return since && enabled ? max(since, enabled) : 0;
+}
+
 struct joint_fault_trace {
 	struct mm_struct *mm;
 	unsigned long addr;
@@ -5107,7 +5117,12 @@ static void joint_tick(struct mem_cgroup *memcg, struct joint_state *s)
 		s->dense_windows = 0;
 	}
 	if (cap != next_cap) {
+		/* Publish a fresh epoch on entry and invalidate it before leaving. */
+		if (next_cap != 9)
+			smp_store_release(&s->cap9_since_ns, 0);
 		WRITE_ONCE(memcg->hermit_order_cap, next_cap);
+		if (next_cap == 9)
+			smp_store_release(&s->cap9_since_ns, ktime_get_ns());
 		WRITE_ONCE(s->switches, s->switches + 1);
 		s->dense_windows = 0;
 	}

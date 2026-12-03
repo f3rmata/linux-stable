@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/debugfs.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/random.h>
 #include <linux/seq_file.h>
 #include "hermit_residency.h"
@@ -63,6 +64,28 @@ static ssize_t residency_write(struct file *file, const char __user *buf,
 DEFINE_SHOW_STORE_ATTRIBUTE(residency);
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+/* Serialize debugfs writers so repeated nonzero writes preserve the epoch. */
+static DEFINE_MUTEX(joint_enable_lock);
+u64 joint_enabled_since_ns __read_mostly;
+
+static int joint_enable_get(void *unused, u64 *value)
+{
+	*value = READ_ONCE(joint_ctl_enable);
+	return 0;
+}
+
+static int joint_enable_set(void *unused, u64 value)
+{
+	if (value > U32_MAX)
+		return -ERANGE;
+	mutex_lock(&joint_enable_lock);
+	if (!!value != joint_enabled())
+		smp_store_release(&joint_enabled_since_ns, value ? ktime_get_ns() : 0);
+	WRITE_ONCE(joint_ctl_enable, value);
+	mutex_unlock(&joint_enable_lock);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(joint_enable_fops, joint_enable_get, joint_enable_set, "%llu\n");
 DEFINE_SHOW_ATTRIBUTE(joint_stats);
 #endif
 
@@ -71,7 +94,7 @@ void hermit_residency_init(struct dentry *root)
 	umode_t rw = S_IRUSR | S_IWUSR;
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
-	debugfs_create_u32("joint_ctl_enable", rw, root, &joint_ctl_enable);
+	debugfs_create_file("joint_ctl_enable", rw, root, NULL, &joint_enable_fops);
 	debugfs_create_file("joint_ctl_stats", 0400, root, NULL, &joint_stats_fops);
 #endif
 	debugfs_create_ulong("reserve_gate_pages", rw, root, &reserve_gate_pages);

@@ -98,6 +98,7 @@
 
 #include "pgalloc-track.h"
 #include "hermit_retain.h"
+#include "hermit_coalesce.h"
 #include "internal.h"
 #include <linux/random.h>
 #include "joint_ctl.h"
@@ -5359,6 +5360,24 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		bool synchronous_direct =
 			data_race(si->flags & SWP_SYNCHRONOUS_IO);
 #ifdef CONFIG_HERMIT
+		if (hermit_remote_fault && hmt_ctl_flag(HMT_BPS_SCACHE)) {
+			int mapped = hermit_coalesce(vmf, si, &swapcache_wq);
+
+			if (mapped) {
+				hermit_major_fault = true;
+				adc_interval.subtype = ADC_SWAP_MAJOR;
+				hermit_stat_inc(HMT_STAT_ONDEMAND_SWAPIN);
+				count_vm_event(PGMAJFAULT);
+				count_memcg_event_mm(vma->vm_mm, PGMAJFAULT);
+				hermit_policy_installed(vmf, ALIGN_DOWN(vmf->address,
+						mapped * PAGE_SIZE), mapped, 0);
+				hermit_pebs_fault(vma->vm_mm, vmf->address,
+						vmf->hermit_fault_pc, hermit_observe_start_ns);
+				hermit_pebs_account_swapin(vma->vm_mm, ilog2(mapped));
+				ret = VM_FAULT_MAJOR;
+				goto out;
+			}
+		}
 		/* Before any swap-in path below replaces the shadow. */
 		if (hermit_remote_fault)
 			vmf->hermit_refault = hermit_shadow_refault(entry);

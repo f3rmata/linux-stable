@@ -26,6 +26,10 @@
 #include <asm/pgalloc.h>
 #include "internal.h"
 #include "mm_slot.h"
+#include <linux/debugfs.h>
+#include "hermit_targeted.h"
+#include "hermit_residency.h"
+#include "joint_ctl.h"
 
 enum scan_result {
 	SCAN_FAIL,
@@ -95,6 +99,8 @@ static struct kmem_cache *mm_slot_cache __ro_after_init;
 
 struct collapse_control {
 	bool is_khugepaged;
+	bool targeted;
+	unsigned int max_swap;
 
 	/* Num pages scanned per node */
 	u32 node_load[MAX_NUMNODES];
@@ -553,7 +559,7 @@ static int __collapse_huge_page_isolate(struct vm_area_struct *vma,
 			++none_or_zero;
 			if (!userfaultfd_armed(vma) &&
 			    (!cc->is_khugepaged ||
-			     none_or_zero <= khugepaged_max_ptes_none)) {
+			     (!cc->targeted && none_or_zero <= khugepaged_max_ptes_none))) {
 				continue;
 			} else {
 				result = SCAN_EXCEED_NONE_PTE;
@@ -922,6 +928,9 @@ static int hugepage_vma_revalidate(struct mm_struct *mm, unsigned long address,
 	 * thp_vma_allowable_order may return true for qualified file
 	 * vmas.
 	 */
+	if (cc->targeted && ((vma->vm_flags & (VM_SHARED | VM_LOCKED_MASK | VM_SPECIAL | VM_MERGEABLE)) ||
+			     userfaultfd_armed(vma)))
+		return SCAN_VMA_CHECK;
 	if (expect_anon && (!(*vmap)->anon_vma || !vma_is_anonymous(*vmap)))
 		return SCAN_PAGE_ANON;
 	return SCAN_SUCCEED;
@@ -985,7 +994,7 @@ static int check_pmd_still_valid(struct mm_struct *mm,
 static int __collapse_huge_page_swapin(struct mm_struct *mm,
 				       struct vm_area_struct *vma,
 				       unsigned long start_addr, pmd_t *pmd,
-				       int referenced)
+				       int referenced, unsigned int budget)
 {
 	int swapped_in = 0;
 	vm_fault_t ret = 0;
@@ -1020,6 +1029,12 @@ static int __collapse_huge_page_swapin(struct mm_struct *mm,
 		if (!is_swap_pte(vmf.orig_pte))
 			continue;
 
+		if (swapped_in >= budget) {
+			pte_unmap(pte);
+			mmap_read_unlock(mm);
+			result = SCAN_EXCEED_SWAP_PTE;
+			goto out;
+		}
 		vmf.pte = pte;
 		vmf.ptl = ptl;
 		ret = do_swap_page(&vmf);
@@ -1066,6 +1081,8 @@ static int alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
 	int node = hpage_collapse_find_target_node(cc);
 	struct folio *folio;
 
+	if (cc->targeted)
+		gfp = GFP_TRANSHUGE_LIGHT;
 	folio = __folio_alloc(gfp, HPAGE_PMD_ORDER, node, &cc->alloc_nmask);
 	if (!folio) {
 		*foliop = NULL;
@@ -1084,6 +1101,19 @@ static int alloc_charge_folio(struct folio **foliop, struct mm_struct *mm,
 
 	*foliop = folio;
 	return SCAN_SUCCEED;
+}
+
+/* mmap_write_lock() also starts the per-VMA lock sequence on success. */
+static bool collapse_mmap_write_trylock(struct mm_struct *mm)
+{
+	bool locked;
+
+	__mmap_lock_trace_start_locking(mm, true);
+	locked = down_write_trylock(&mm->mmap_lock);
+	if (locked)
+		mm_lock_seqcount_begin(mm);
+	__mmap_lock_trace_acquire_returned(mm, true, locked);
+	return locked;
 }
 
 static int collapse_huge_page(struct mm_struct *mm, unsigned long address,
@@ -1114,7 +1144,14 @@ static int collapse_huge_page(struct mm_struct *mm, unsigned long address,
 	if (result != SCAN_SUCCEED)
 		goto out_nolock;
 
-	mmap_read_lock(mm);
+	if (cc->targeted) {
+		if (!mmap_read_trylock(mm)) {
+			result = SCAN_PAGE_LOCK;
+			goto out_nolock;
+		}
+	} else {
+		mmap_read_lock(mm);
+	}
 	result = hugepage_vma_revalidate(mm, address, true, &vma, cc);
 	if (result != SCAN_SUCCEED) {
 		mmap_read_unlock(mm);
@@ -1134,7 +1171,7 @@ static int collapse_huge_page(struct mm_struct *mm, unsigned long address,
 		 * that case.  Continuing to collapse causes inconsistency.
 		 */
 		result = __collapse_huge_page_swapin(mm, vma, address, pmd,
-						     referenced);
+						     referenced, cc->targeted ? cc->max_swap : UINT_MAX);
 		if (result != SCAN_SUCCEED)
 			goto out_nolock;
 	}
@@ -1148,7 +1185,14 @@ static int collapse_huge_page(struct mm_struct *mm, unsigned long address,
 	 * UFFDIO_MOVE is prevented to race as well thanks to the
 	 * mmap_lock.
 	 */
-	mmap_write_lock(mm);
+	if (cc->targeted) {
+		if (!collapse_mmap_write_trylock(mm)) {
+			result = SCAN_PAGE_LOCK;
+			goto out_nolock;
+		}
+	} else {
+		mmap_write_lock(mm);
+	}
 	result = hugepage_vma_revalidate(mm, address, true, &vma, cc);
 	if (result != SCAN_SUCCEED)
 		goto out_up_write;
@@ -1284,7 +1328,7 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 		if (is_swap_pte(pteval)) {
 			++unmapped;
 			if (!cc->is_khugepaged ||
-			    unmapped <= khugepaged_max_ptes_swap) {
+			    unmapped <= (cc->targeted ? cc->max_swap : khugepaged_max_ptes_swap)) {
 				/*
 				 * Always be strict with uffd-wp
 				 * enabled swap entries.  Please see
@@ -1305,7 +1349,7 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 			++none_or_zero;
 			if (!userfaultfd_armed(vma) &&
 			    (!cc->is_khugepaged ||
-			     none_or_zero <= khugepaged_max_ptes_none)) {
+			     (!cc->targeted && none_or_zero <= khugepaged_max_ptes_none))) {
 				continue;
 			} else {
 				result = SCAN_EXCEED_NONE_PTE;
@@ -1419,6 +1463,260 @@ out:
 				     none_or_zero, result, unmapped);
 	return result;
 }
+
+#if defined(CONFIG_HERMIT) && defined(CONFIG_X86_64) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+#define TARGET_QUEUE_SIZE 256
+struct target_candidate {
+	struct mm_struct *mm;
+	unsigned long addr;
+	enum targeted_source source;
+	u64 generation;
+};
+
+static struct target_candidate target_queue[TARGET_QUEUE_SIZE];
+/* Keep identity without extending mm lifetime beyond dequeue. */
+static struct {
+	u64 ctx_id;
+	unsigned long addr, expires;
+} recent[TARGET_QUEUE_SIZE];
+static unsigned int recent_pos, queue_head, queue_len;
+static u64 target_generation;
+static DEFINE_SPINLOCK(target_lock);
+static DEFINE_MUTEX(target_worker_lock);
+static DECLARE_WAIT_QUEUE_HEAD(target_wait);
+unsigned int targeted_mode __read_mostly;
+unsigned int targeted_min_subpages __read_mostly = 1;
+static unsigned int target_max_swap __read_mostly;
+static u32 target_stable_ms __read_mostly = 1000;
+
+enum target_event {
+	ENQUEUED_FAULT, ENQUEUED_PEBS, DEDUP, CAP_R, TRYLOCK, ATTEMPT,
+	SUCCESS, FAIL_SWAP, FAIL_OTHER, FULL, EXIT_SKIP, STALE, FINISHED,
+	CAP_SKIP, R_SKIP, BAD_VMA, CAP_DEBOUNCE, NR_TARGET_EVENTS
+};
+static const char *const target_names[] = {
+	"enqueued_fault", "enqueued_pebs", "dedup_skip", "cap_r_skip", "trylock_skip",
+	"scan_attempts", "scan_succeeded", "scan_fail_swap", "scan_fail_other",
+	"queue_full", "exit_skip", "stale_mode", "finished", "cap_skip",
+	"headroom_skip", "vma_skip", "cap_debounce_skip"
+};
+static atomic64_t target_stats[NR_TARGET_EVENTS];
+
+static bool target_allowed(struct mm_struct *mm, bool check_margin)
+{
+	struct mem_cgroup *cg;
+	struct page_counter *c;
+	unsigned long reserve = READ_ONCE(reserve_gate_pages) ?: 512;
+	enum target_event reason = CAP_SKIP;
+	u64 since;
+	bool ok = false;
+
+	cg = get_mem_cgroup_from_mm(mm);
+	if (!joint_enabled() || !cg || mem_cgroup_is_root(cg) ||
+	    !cgroup_subsys_on_dfl(memory_cgrp_subsys) ||
+	    READ_ONCE(cg->hermit_order_cap) != HPAGE_PMD_ORDER)
+		goto out;
+	since = joint_cap9_since_ns(cg);
+	if (!since || ktime_get_ns() - since < (u64)READ_ONCE(target_stable_ms) * NSEC_PER_MSEC) {
+		reason = CAP_DEBOUNCE;
+		goto out;
+	}
+	if (check_margin) {
+		reason = R_SKIP;
+		for (c = &cg->memory; c; c = c->parent) {
+			unsigned long max = READ_ONCE(c->max), used = page_counter_read(c);
+
+			if (max != PAGE_COUNTER_MAX &&
+			    (used >= max || max - used < HPAGE_PMD_NR ||
+			     max - used - HPAGE_PMD_NR < reserve))
+				goto out;
+		}
+	}
+	ok = true;
+out:
+	if (cg)
+		mem_cgroup_put(cg);
+	if (!ok) {
+		atomic64_inc(&target_stats[reason]);
+		atomic64_inc(&target_stats[CAP_R]);
+	}
+	return ok;
+}
+
+void targeted_offer(struct mm_struct *mm, unsigned long addr, enum targeted_source source)
+{
+	unsigned int i, slot;
+
+	if (!targeted_enabled(source) || !target_allowed(mm, false))
+		return;
+	addr &= HPAGE_PMD_MASK;
+	spin_lock(&target_lock);
+	if (!targeted_enabled(source))
+		goto unlock;
+	for (i = 0; i < queue_len; i++) {
+		slot = (queue_head + i) % TARGET_QUEUE_SIZE;
+		if (target_queue[slot].mm == mm && target_queue[slot].addr == addr)
+			goto duplicate;
+	}
+	for (i = 0; i < ARRAY_SIZE(recent); i++)
+		if (recent[i].ctx_id == mm->context.ctx_id && recent[i].addr == addr &&
+		    time_before(jiffies, recent[i].expires))
+			goto duplicate;
+	if (queue_len == TARGET_QUEUE_SIZE) {
+		atomic64_inc(&target_stats[FULL]);
+		goto unlock;
+	}
+	recent[recent_pos].ctx_id = mm->context.ctx_id;
+	recent[recent_pos].addr = addr;
+	recent[recent_pos].expires = jiffies + msecs_to_jiffies(200);
+	recent_pos = (recent_pos + 1) % ARRAY_SIZE(recent);
+	slot = (queue_head + queue_len++) % TARGET_QUEUE_SIZE;
+	mmgrab(mm);
+	target_queue[slot] = (struct target_candidate){ mm, addr, source, target_generation };
+	atomic64_inc(&target_stats[source == TARGET_FAULT ? ENQUEUED_FAULT : ENQUEUED_PEBS]);
+	spin_unlock(&target_lock);
+	wake_up(&target_wait);
+	return;
+duplicate:
+	atomic64_inc(&target_stats[DEDUP]);
+unlock:
+	spin_unlock(&target_lock);
+}
+
+static void target_process(struct target_candidate *c)
+{
+	/* Exclusively used by the single consumer. Keep NUMA arrays off stack. */
+	static struct collapse_control cc = { .is_khugepaged = true, .targeted = true };
+	struct mm_struct *mm = c->mm;
+	struct vm_area_struct *vma;
+	bool locked = true;
+	int result;
+
+	if (c->generation != target_generation || !targeted_enabled(c->source)) {
+		atomic64_inc(&target_stats[STALE]);
+		return;
+	}
+	if (!mmget_not_zero(mm)) {
+		atomic64_inc(&target_stats[EXIT_SKIP]);
+		return;
+	}
+	if (!target_allowed(mm, true))
+		goto put;
+	if (!mmap_read_trylock(mm)) {
+		atomic64_inc(&target_stats[TRYLOCK]);
+		goto put;
+	}
+	if (hugepage_vma_revalidate(mm, c->addr, true, &vma, &cc) != SCAN_SUCCEED) {
+		atomic64_inc(&target_stats[BAD_VMA]);
+		goto unlock;
+	}
+	cc.max_swap = READ_ONCE(target_max_swap);
+	atomic64_inc(&target_stats[ATTEMPT]);
+	result = hpage_collapse_scan_pmd(mm, vma, c->addr, &locked, &cc);
+	atomic64_inc(&target_stats[result == SCAN_SUCCEED ? SUCCESS :
+				   result == SCAN_EXCEED_SWAP_PTE ? FAIL_SWAP : FAIL_OTHER]);
+unlock:
+	if (locked)
+		mmap_read_unlock(mm);
+put:
+	mmput(mm);
+}
+
+static int target_thread(void *unused)
+{
+	for (;;) {
+		struct target_candidate c;
+
+		wait_event_idle(target_wait, READ_ONCE(queue_len));
+		spin_lock(&target_lock);
+		c = target_queue[queue_head];
+		queue_head = (queue_head + 1) % TARGET_QUEUE_SIZE;
+		queue_len--;
+		spin_unlock(&target_lock);
+		mutex_lock(&target_worker_lock);
+		target_process(&c);
+		mutex_unlock(&target_worker_lock);
+		mmdrop(c.mm);
+		atomic64_inc(&target_stats[FINISHED]);
+		cond_resched();
+	}
+	return 0;
+}
+
+static int target_knob_set(void *data, u64 value)
+{
+	unsigned int *knob = data;
+
+	if (knob == &targeted_mode) {
+		if (value > 3)
+			return -EINVAL;
+		mutex_lock(&target_worker_lock);
+		spin_lock(&target_lock);
+		if (value != targeted_mode) {
+			target_generation++;
+			memset(recent, 0, sizeof(recent));
+			WRITE_ONCE(targeted_mode, value);
+		}
+		spin_unlock(&target_lock);
+		mutex_unlock(&target_worker_lock);
+	} else {
+		if (knob == &target_max_swap ? value > 16 : (!value || value > HPAGE_PMD_NR))
+			return -EINVAL;
+		WRITE_ONCE(*knob, value);
+	}
+	return 0;
+}
+
+static int target_knob_get(void *data, u64 *value)
+{
+	*value = READ_ONCE(*(unsigned int *)data);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(target_knob_fops, target_knob_get, target_knob_set, "%llu\n");
+
+static int target_stats_show(struct seq_file *s, void *unused)
+{
+	int i;
+
+	for (i = 0; i < NR_TARGET_EVENTS; i++)
+		seq_printf(s, "%s %lld\n", target_names[i], atomic64_read(&target_stats[i]));
+	return 0;
+}
+static int target_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, target_stats_show, NULL);
+}
+
+static ssize_t target_reset(struct file *file, const char __user *buf, size_t len, loff_t *pos)
+{
+	unsigned int v, i;
+
+	if (kstrtouint_from_user(buf, len, 0, &v) || v)
+		return -EINVAL;
+	for (i = 0; i < NR_TARGET_EVENTS; i++)
+		atomic64_set(&target_stats[i], 0);
+	return len;
+}
+
+static const struct file_operations target_rw_stats = {
+	.open = target_stats_open, .read = seq_read, .write = target_reset,
+	.llseek = seq_lseek, .release = single_release,
+};
+
+void targeted_init(struct dentry *root)
+{
+	if (IS_ERR(kthread_run(target_thread, NULL, "hermit_collapsed"))) {
+		pr_err("failed to start hermit_collapsed\n");
+		return;
+	}
+	WRITE_ONCE(targeted_mode, TARGET_FAULT);
+	debugfs_create_u32("targeted_collapse_cap9_stable_ms", 0600, root, &target_stable_ms);
+	debugfs_create_file("targeted_collapse_mode", 0600, root, &targeted_mode, &target_knob_fops);
+	debugfs_create_file("targeted_collapse_max_swap", 0600, root, &target_max_swap, &target_knob_fops);
+	debugfs_create_file("targeted_collapse_pebs_min_subpages", 0600, root, &targeted_min_subpages, &target_knob_fops);
+	debugfs_create_file("targeted_collapse_stats", 0600, root, NULL, &target_rw_stats);
+}
+#endif
 
 static void collect_mm_slot(struct mm_slot *slot)
 {
@@ -2783,6 +3081,7 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 	if (!cc)
 		return -ENOMEM;
 	cc->is_khugepaged = false;
+	cc->targeted = false;
 
 	mmgrab(mm);
 	lru_add_drain_all();

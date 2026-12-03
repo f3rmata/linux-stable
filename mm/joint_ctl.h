@@ -5,6 +5,8 @@
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 extern u32 residency_probe_mode, probe_shift;
 extern unsigned int joint_ctl_enable;
+extern u64 joint_enabled_since_ns;
+u64 joint_cap9_since_ns(struct mem_cgroup *memcg);
 static inline bool joint_enabled(void)
 {
 	return READ_ONCE(joint_ctl_enable);

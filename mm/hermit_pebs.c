@@ -12,6 +12,7 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/debugfs.h>
+#include "hermit_targeted.h"
 #include <linux/seq_file.h>
 #include <linux/hash.h>
 #include <linux/bitops.h>
@@ -475,13 +476,14 @@ static void hermit_region_sample(struct mm_struct *mm, unsigned long addr,
 	struct hermit_region *r;
 	u64 now = ktime_get_ns();
 	unsigned int i;
-	bool recorded = false;
+	bool recorded = false, offer = false;
+	unsigned int threshold = targeted_enabled(TARGET_PEBS) ? targeted_threshold() : 0;
 	bool heat_on = (hermit_policy_feature(HERMIT_POLICY_SPLIT) ||
 			hermit_policy_feature(HERMIT_POLICY_SPLIT_OBS)) &&
 		       hermit_policy_active(mm);
 
 	/* A resident folio can be sampled before the mm's first swap fault. */
-	if (!st && heat_on)
+	if (!st && (heat_on || threshold))
 		st = hermit_pebs_state_get(mm);
 	if (!st)
 		return;
@@ -490,19 +492,30 @@ static void hermit_region_sample(struct mm_struct *mm, unsigned long addr,
 	/* Only the split policy consumes heat, so SPLIT off keeps the table
 	 * exactly as the 4 KiB predictor left it.
 	 */
-	if (heat_on)
+	if (heat_on || threshold)
 		r = hermit_region_get(st, addr);
 	else
 		r = hermit_region_lookup(
 			st, addr & ~((1UL << HERMIT_REGION_SHIFT) - 1));
 	if (r) {
-		u8 *heat = heat_on ? hermit_region_heat(r, now) : NULL;
+		u8 *heat = (heat_on || threshold > 1) ? hermit_region_heat(r, now) : NULL;
 
 		/* Load and store misses both count as an access to the page. */
 		if (heat)
 			hermit_heat_add(heat, &r->heat_ns,
 					hermit_page_offset(addr), now,
 					hermit_heat_period());
+		if (threshold == 1) {
+			offer = true;
+		} else if (threshold && heat) {
+			unsigned int covered = 0;
+
+			for (i = 0; i < HERMIT_REGION_NR_SUBPAGES; i++)
+				if (heat[i] && ++covered >= threshold) {
+					offer = true;
+					break;
+				}
+		}
 		for (i = 0; i < ARRAY_SIZE(r->window); i++) {
 			struct hermit_pending_window *w = &r->window[i];
 
@@ -518,6 +531,8 @@ static void hermit_region_sample(struct mm_struct *mm, unsigned long addr,
 	atomic_long_inc(&hermit_policy_counters[recorded ? HPC_SAMPLE_WINDOW :
 							   HPC_LATE]);
 	spin_unlock(&st->lock);
+	if (offer)
+		targeted_offer(mm, addr, TARGET_PEBS);
 }
 
 bool hermit_pebs_snapshot(struct mm_struct *mm, unsigned long addr,

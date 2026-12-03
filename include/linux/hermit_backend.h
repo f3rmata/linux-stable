@@ -14,10 +14,11 @@ struct hermit_backend_ops;
  */
 #define HERMIT_SWAPIN_MAX 64
 
-/* Each member owns one locked, charged base page until poll completes. */
+/* Each member selects one base page. Its folio stays live until poll completes. */
 struct hermit_batch {
 	struct folio *folios[HERMIT_BATCH_MAX];
 	swp_entry_t entries[HERMIT_BATCH_MAX];
+	u16 subpages[HERMIT_BATCH_MAX];
 	unsigned long offsets[HERMIT_BATCH_MAX];
 	unsigned long addresses[HERMIT_BATCH_MAX];
 	int status[HERMIT_BATCH_MAX];
