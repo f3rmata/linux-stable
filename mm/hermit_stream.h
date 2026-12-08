@@ -44,6 +44,7 @@ struct stream_decision {
 	u64 generation;
 	unsigned int run;
 	bool tracked;
+	bool order0;
 };
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_THP_SWAP)
@@ -56,7 +57,7 @@ static inline bool stream_enabled(void)
 bool stream_scope(struct vm_fault *vmf);
 bool stream_first_touch(struct vm_fault *vmf);
 void stream_hit(struct vm_fault *vmf);
-bool stream_route(struct vm_fault *vmf, struct stream_decision *decision);
+bool stream_route(struct vm_fault *vmf, struct stream_decision *decision, bool remote);
 void stream_commit(struct vm_fault *vmf, struct stream_decision *decision,
 		   unsigned long start, unsigned int nr);
 void stream_count(enum stream_event event, unsigned long count);
@@ -68,7 +69,7 @@ static inline bool stream_enabled(void) { return false; }
 static inline bool stream_scope(struct vm_fault *vmf) { return false; }
 static inline bool stream_first_touch(struct vm_fault *vmf) { return false; }
 static inline void stream_hit(struct vm_fault *vmf) {}
-static inline bool stream_route(struct vm_fault *vmf, struct stream_decision *d) { return false; }
+static inline bool stream_route(struct vm_fault *vmf, struct stream_decision *d, bool remote) { return true; }
 static inline void stream_commit(struct vm_fault *vmf, struct stream_decision *d,
 				 unsigned long start, unsigned int nr) {}
 static inline void stream_count(enum stream_event event, unsigned long count) {}

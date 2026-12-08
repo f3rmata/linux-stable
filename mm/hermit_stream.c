@@ -13,11 +13,17 @@
 #if defined(CONFIG_MEMCG) && defined(CONFIG_THP_SWAP)
 DEFINE_STATIC_KEY_FALSE(hermit_stream_key);
 static DEFINE_MUTEX(stream_mutex);
+/* The low two bits select the policy. A change invalidates old runs. */
 static u64 stream_generation;
+
+static unsigned int stream_mode(u64 generation)
+{
+	return generation & 3;
+}
 
 static int stream_get(void *unused, u64 *val)
 {
-	*val = stream_enabled();
+	*val = stream_mode(READ_ONCE(stream_generation));
 	return 0;
 }
 
@@ -25,16 +31,18 @@ static int stream_set(void *unused, u64 val)
 {
 	int err = 0;
 
-	if (val > 1)
+	if (val > 2)
 		return -EINVAL;
 	mutex_lock(&stream_mutex);
 	if (val && (!hermit_backend_ready() || !hmt_ctl_flag(HMT_BPS_SCACHE)))
 		err = -ENODEV;
-	else if (val && !stream_enabled()) {
-		WRITE_ONCE(stream_generation, stream_generation + 1);
-		static_branch_enable(&hermit_stream_key);
-	} else if (!val && stream_enabled())
-		static_branch_disable(&hermit_stream_key);
+	else if (val != stream_mode(stream_generation)) {
+		WRITE_ONCE(stream_generation, ((stream_generation & ~3ULL) + 4) | val);
+		if (val && !stream_enabled())
+			static_branch_enable(&hermit_stream_key);
+		else if (!val)
+			static_branch_disable(&hermit_stream_key);
+	}
 	mutex_unlock(&stream_mutex);
 	return err;
 }
@@ -75,22 +83,38 @@ bool stream_first_touch(struct vm_fault *vmf)
 	return allowed;
 }
 
-bool stream_route(struct vm_fault *vmf, struct stream_decision *d)
+static bool stream_exclusive(struct vm_fault *vmf)
+{
+	return pte_swp_exclusive(vmf->orig_pte) &&
+	       __swap_count(pte_to_swp_entry(vmf->orig_pte)) == 1;
+}
+
+bool stream_route(struct vm_fault *vmf, struct stream_decision *d, bool remote)
 {
 	typeof(current->hermit_stream) *s = &current->hermit_stream;
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long page = vmf->address >> PAGE_SHIFT;
 	enum stream_event reason;
+	bool write = vmf->flags & FAULT_FLAG_WRITE;
+	bool tiered;
 
-	d->tracked = true;
 	d->generation = READ_ONCE(stream_generation);
+	tiered = stream_mode(d->generation) == 2;
+	if (!remote || !stream_scope(vmf)) {
+		if (tiered)
+			s->run = 0;
+		return !tiered;
+	}
+	d->tracked = true;
 	stream_count(STREAM_MISS, 1);
-	if (vmf->flags & FAULT_FLAG_WRITE)
+	/* In mode 2 write is an attribute, independent of the routing reason. */
+	if (tiered && write)
+		stream_count(STREAM_WRITE, 1);
+	if (!tiered && write)
 		reason = STREAM_WRITE;
 	else if (vmf->flags & FAULT_FLAG_UNSHARE)
 		reason = STREAM_UNSHARE;
-	else if (!pte_swp_exclusive(vmf->orig_pte) ||
-		 __swap_count(pte_to_swp_entry(vmf->orig_pte)) != 1)
+	else if (!stream_exclusive(vmf))
 		reason = STREAM_NONEXCL;
 	else if (pte_swp_uffd_wp(vmf->orig_pte))
 		reason = STREAM_UNSUPPORTED;
@@ -106,17 +130,20 @@ bool stream_route(struct vm_fault *vmf, struct stream_decision *d)
 		stream_count(d->run == 1 ? STREAM_RUN1 :
 			     d->run == 12 ? STREAM_RUN12 : STREAM_RUN2_11, 1);
 		reason = d->run == 12 ? STREAM_ADMIT : STREAM_COLD;
+		d->order0 = tiered && write && d->run < 12;
 	}
 	if (!d->run)
 		s->run = 0;
 	stream_count(reason, 1);
-	return reason == STREAM_ADMIT;
+	return reason == STREAM_ADMIT || d->order0;
 }
 
 void stream_hit(struct vm_fault *vmf)
 {
 	stream_count(STREAM_HIT, 1);
-	if (vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_UNSHARE))
+	if ((vmf->flags & FAULT_FLAG_UNSHARE) ||
+	    (stream_mode(READ_ONCE(stream_generation)) == 2 ?
+	     !stream_exclusive(vmf) : (vmf->flags & FAULT_FLAG_WRITE)))
 		current->hermit_stream.run = 0;
 }
 

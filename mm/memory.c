@@ -4944,12 +4944,12 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 
 		int merged = 0;
 
-		if (stream_enabled() && hermit_direct && stream_scope(vmf)) {
-			hermit_direct = stream_route(vmf, &stream);
-			if (!hermit_direct)
-				synchronous_direct = false;
+		if (stream_enabled() && (hermit_direct || synchronous_direct) &&
+		    !stream_route(vmf, &stream, hermit_direct)) {
+			hermit_direct = false;
+			synchronous_direct = false;
 		}
-		if (hermit_direct)
+		if (hermit_direct && !stream.order0)
 			merged = hermit_coalesce(vmf, si, &swapcache_wq, stream.tracked);
 		if (merged) {
 			if (stream.tracked) {
@@ -4975,7 +4975,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		     ) &&
 		    __swap_count(entry) == 1) {
 			/* skip swapcache */
-			folio = hermit_adc_call(ADC_ALLOC_PAGE, alloc_swap_folio(vmf, stream.tracked));
+			folio = hermit_adc_call(ADC_ALLOC_PAGE,
+					stream.order0 ? __alloc_swap_folio(vmf) :
+					alloc_swap_folio(vmf, stream.tracked));
 			if (folio) {
 				__folio_set_locked(folio);
 				__folio_set_swapbacked(folio);
