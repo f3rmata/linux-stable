@@ -1677,6 +1677,13 @@ struct task_struct {
 	 * New fields for task_struct should be added above here, so that
 	 * they are included in the randomized portion of task_struct.
 	 */
+#if defined(CONFIG_HERMIT) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+	struct {
+		u64 generation, mm_id;
+		unsigned long vma_start, vma_end, last_page;
+		unsigned int run;
+	} hermit_stream;
+#endif
 	randomized_struct_fields_end
 } __attribute__ ((aligned (64)));
 

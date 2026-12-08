@@ -72,6 +72,7 @@
 
 #include "internal.h"
 #include "hermit_retain.h"
+#include "hermit_stream.h"
 #include "joint_ctl.h"
 #include "swap.h"
 
@@ -795,6 +796,9 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 		if (reclaimed && !mapping_exiting(mapping))
 			shadow = workingset_eviction(folio, target_memcg);
 		hermit_retain_drop(folio, reclaimed);
+		if (stream_enabled() && reclaimed && folio_test_anon(folio))
+			stream_count_memcg(folio_memcg(folio), STREAM_CLEAN_RECLAIM_PAGES,
+					   folio_nr_pages(folio));
 		__swap_cache_del_folio(ci, folio, swap, shadow);
 		memcg1_swapout(folio, swap);
 		swap_cluster_unlock_irq(ci);

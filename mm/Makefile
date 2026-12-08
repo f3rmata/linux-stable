@@ -77,7 +77,7 @@ endif
 
 obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o
 obj-$(CONFIG_ZSWAP)	+= zswap.o
-obj-$(CONFIG_HERMIT)	+= hermit.o hermit_backend.o hermit_coalesce.o hermit_stats.o hermit_residency.o
+obj-$(CONFIG_HERMIT)	+= hermit.o hermit_backend.o hermit_coalesce.o hermit_stats.o hermit_residency.o hermit_stream.o
 obj-$(CONFIG_HAS_DMA)	+= dmapool.o
 obj-$(CONFIG_HUGETLBFS)	+= hugetlb.o
 ifdef CONFIG_CMA

@@ -96,6 +96,7 @@
 #include "pgalloc-track.h"
 #include "hermit_retain.h"
 #include "hermit_coalesce.h"
+#include "hermit_stream.h"
 #include "internal.h"
 #include <linux/random.h>
 #include "joint_ctl.h"
@@ -4593,7 +4594,7 @@ static inline unsigned long thp_swap_suitable_orders(pgoff_t swp_offset,
 	return orders;
 }
 
-static struct folio *alloc_swap_folio(struct vm_fault *vmf)
+static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool stream)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long candidate_orders = BIT(PMD_ORDER) - 1;
@@ -4638,6 +4639,8 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf)
 	if (hermit_backend_entry_order(entry) == PMD_ORDER &&
 	    (hermit_backend_effective_order_mask() & BIT(PMD_ORDER)))
 		candidate_orders |= BIT(PMD_ORDER);
+	if (stream)
+		candidate_orders &= hermit_backend_effective_order_mask() & GENMASK(6, 0);
 #endif
 	/*
 	 * Get a list of enabled large orders suitable for swapping in a THP.
@@ -4718,7 +4721,7 @@ fallback:
 	return __alloc_swap_folio(vmf);
 }
 #else /* !CONFIG_TRANSPARENT_HUGEPAGE */
-static struct folio *alloc_swap_folio(struct vm_fault *vmf)
+static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool stream)
 {
 	return __alloc_swap_folio(vmf);
 }
@@ -4817,6 +4820,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	rmap_t rmap_flags = RMAP_NONE;
 	bool need_clear_cache = false;
 	bool exclusive = false;
+	struct stream_decision stream = {};
 	swp_entry_t entry;
 	pte_t pte;
 	vm_fault_t ret = 0;
@@ -4911,6 +4915,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	if (folio) {
 		swap_update_readahead(folio, vma, vmf->address);
 #ifdef CONFIG_HERMIT
+		if (stream_enabled() && hmt_ctl_flag(HMT_BPS_SCACHE) &&
+		    stream_scope(vmf) && hermit_backend_entry_remote(entry))
+			stream_hit(vmf);
 		hermit_stat_inc(HMT_STAT_HIT_ON_SWAPCACHE);
 #endif
 	}
@@ -4935,7 +4942,22 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				     hermit_backend_ready() &&
 				     hermit_backend_entry_remote(entry);
 
-		if (hermit_direct && hermit_coalesce(vmf, si, &swapcache_wq)) {
+		int merged = 0;
+
+		if (stream_enabled() && hermit_direct && stream_scope(vmf)) {
+			hermit_direct = stream_route(vmf, &stream);
+			if (!hermit_direct)
+				synchronous_direct = false;
+		}
+		if (hermit_direct)
+			merged = hermit_coalesce(vmf, si, &swapcache_wq, stream.tracked);
+		if (merged) {
+			if (stream.tracked) {
+				stream_count(STREAM_MERGE_ORDER + ilog2(merged), 1);
+				stream_commit(vmf, &stream,
+					      ALIGN_DOWN(vmf->address, (unsigned long)merged * PAGE_SIZE),
+					      merged);
+			}
 			hermit_major_fault = true;
 			adc_interval.subtype = ADC_SWAP_MAJOR;
 			hermit_stat_inc(HMT_STAT_ONDEMAND_SWAPIN);
@@ -4953,7 +4975,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		     ) &&
 		    __swap_count(entry) == 1) {
 			/* skip swapcache */
-			folio = hermit_adc_call(ADC_ALLOC_PAGE, alloc_swap_folio(vmf));
+			folio = hermit_adc_call(ADC_ALLOC_PAGE, alloc_swap_folio(vmf, stream.tracked));
 			if (folio) {
 				__folio_set_locked(folio);
 				__folio_set_swapbacked(folio);
@@ -4978,6 +5000,10 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 					 * repeated page faults.
 					 */
 					add_wait_queue(&swapcache_wq, &wait);
+#ifdef CONFIG_HERMIT
+					if (stream.tracked)
+						stream_count(STREAM_SLOT_FAIL, 1);
+#endif
 					schedule_timeout_uninterruptible(1);
 					remove_wait_queue(&swapcache_wq, &wait);
 					goto out_page;
@@ -5002,6 +5028,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 						&hermit_read_start_ns);
 
 					if (err) {
+						if (stream.tracked)
+							stream_count(STREAM_IO_FAIL, 1);
 						/*
 						 * No remote I/O was submitted and the folio
 						 * is still locked and private.  Undo the
@@ -5059,6 +5087,10 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 swapin_allocated:
 #endif
 		if (!folio) {
+#ifdef CONFIG_HERMIT
+			if (stream.tracked)
+				stream_count(STREAM_ALLOC_FAIL, 1);
+#endif
 			/*
 			 * Back out if somebody else faulted in this pte
 			 * while we released the pte lock.
@@ -5155,6 +5187,10 @@ swapin_allocated:
 		goto out_nomap;
 
 	if (unlikely(!folio_test_uptodate(folio))) {
+#ifdef CONFIG_HERMIT
+		if (stream.tracked)
+			stream_count(STREAM_IO_FAIL, 1);
+#endif
 		ret = VM_FAULT_SIGBUS;
 		goto out_nomap;
 	}
@@ -5366,6 +5402,16 @@ check_folio:
 			set_ptes(vma->vm_mm, address, ptep, pte, nr_pages);
 	}
 #ifdef CONFIG_HERMIT
+	if (stream.tracked) {
+		if (swapcache) {
+			stream_count(STREAM_CACHE_MAP, 1);
+			if (!write_fault && folio_test_swapcache(folio))
+				stream_count(STREAM_BACKED_PAGES, nr_pages);
+		} else {
+			stream_count(STREAM_DIRECT_ORDER + ilog2(nr_pages), 1);
+		}
+		stream_commit(vmf, &stream, address, nr_pages);
+	}
 	if (unlikely(READ_ONCE(reserve_gate_pages)) && (need_clear_cache || retain))
 		hermit_residency_count(folio_order(folio), INSTALLED);
 	/*
@@ -5412,6 +5458,10 @@ unlock:
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
 out:
 	/* Clear the swap cache pin for direct swapin after PTL unlock */
+#ifdef CONFIG_HERMIT
+	if (stream.tracked)
+		stream_count(ret & VM_FAULT_ERROR ? STREAM_ERROR : STREAM_RETRY, 1);
+#endif
 	if (need_clear_cache) {
 		swapcache_clear(si, entry, nr_pages);
 		if (waitqueue_active(&swapcache_wq))
@@ -5428,12 +5478,18 @@ out:
 #endif
 	return ret;
 out_nomap:
+#ifdef CONFIG_HERMIT
+	if (stream.tracked && !(ret & VM_FAULT_ERROR))
+		stream_count(STREAM_PTE_RACE, 1);
+#endif
 	if (vmf->pte)
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
 out_page:
 	folio_unlock(folio);
 out_release:
 #ifdef CONFIG_HERMIT
+	if (stream.tracked)
+		stream_count(ret & VM_FAULT_ERROR ? STREAM_ERROR : STREAM_RETRY, 1);
 	if (retain)
 		hermit_retain_count(RETAIN_REVALIDATE);
 #endif
@@ -5496,6 +5552,10 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
 	 */
 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
 					  BIT(PMD_ORDER) - 1);
+	if (orders && stream_enabled() && stream_first_touch(vmf)) {
+		stream_count(STREAM_FIRST_LIMITED, 1);
+		goto fallback;
+	}
 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
 
 	if (!orders)
@@ -5658,6 +5718,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	folio_ref_add(folio, nr_pages - 1);
 	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
 	count_mthp_stat(folio_order(folio), MTHP_STAT_ANON_FAULT_ALLOC);
+	if (stream_enabled() && stream_first_touch(vmf))
+		stream_count(STREAM_FIRST_ORDER + folio_order(folio), 1);
 	folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
 	folio_add_lru_vma(folio, vma);
 setpte:

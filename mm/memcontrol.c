@@ -68,6 +68,7 @@
 #include <linux/random.h>
 #include "joint_ctl.h"
 #include "hermit_residency.h"
+#include "hermit_stream.h"
 #include <net/sock.h>
 #include <net/ip.h>
 #include "slab.h"
@@ -522,7 +523,74 @@ struct memcg_vmstats_percpu {
 	/* Delta calculation for lockless upward propagation */
 	long state_prev[MEMCG_VMSTAT_SIZE];
 	unsigned long events_prev[NR_MEMCG_EVENTS];
+#if defined(CONFIG_HERMIT) && defined(CONFIG_THP_SWAP)
+	unsigned long stream_events[STREAM_NR];
+#endif
 } ____cacheline_aligned;
+
+#if defined(CONFIG_HERMIT) && defined(CONFIG_THP_SWAP)
+void stream_count_memcg(struct mem_cgroup *memcg, enum stream_event event,
+			unsigned long count)
+{
+	if (memcg)
+		this_cpu_add(memcg->vmstats_percpu->stream_events[event], count);
+}
+
+void stream_count(enum stream_event event, unsigned long count)
+{
+	rcu_read_lock();
+	stream_count_memcg(mem_cgroup_from_task(current), event, count);
+	rcu_read_unlock();
+}
+
+static int stream_stats_show(struct seq_file *m, void *v)
+{
+	static const char *const names[] = {
+		[STREAM_FIRST_LIMITED] = "first_limited",
+		[STREAM_HIT] = "hit",
+		[STREAM_MISS] = "miss",
+		[STREAM_WRITE] = "write",
+		[STREAM_UNSHARE] = "unshare",
+		[STREAM_NONEXCL] = "nonexcl",
+		[STREAM_UNSUPPORTED] = "unsupported",
+		[STREAM_COLD] = "cold",
+		[STREAM_ADMIT] = "admit",
+		[STREAM_RUN1] = "run1",
+		[STREAM_RUN2_11] = "run2_11",
+		[STREAM_RUN12] = "run12",
+		[STREAM_RESET] = "reset",
+		[STREAM_CACHE_MAP] = "cache_map",
+		[STREAM_BACKED_PAGES] = "backed_pages",
+		[STREAM_CLEAN_RECLAIM_PAGES] = "clean_reclaim_pages",
+		[STREAM_RETRY] = "retry",
+		[STREAM_ERROR] = "error",
+		[STREAM_ALLOC_FAIL] = "alloc_fail",
+		[STREAM_SHAPE_FAIL] = "shape_fail",
+		[STREAM_CACHE_MEMBER] = "cache_member",
+		[STREAM_SLOT_FAIL] = "slot_fail",
+		[STREAM_IO_FAIL] = "io_fail",
+		[STREAM_PTE_RACE] = "pte_race",
+	};
+	struct mem_cgroup *cg = mem_cgroup_from_css(seq_css(m));
+	int i, cpu;
+
+	for (i = 0; i < STREAM_NR; i++) {
+		unsigned long sum = 0;
+
+		for_each_possible_cpu(cpu)
+			sum += READ_ONCE(per_cpu_ptr(cg->vmstats_percpu, cpu)->stream_events[i]);
+		if (i < STREAM_FIRST_ORDER)
+			seq_printf(m, "%s %lu\n", names[i], sum);
+		else {
+			const char *group = i < STREAM_DIRECT_ORDER ? "first" :
+				(i < STREAM_MERGE_ORDER ? "direct" : "merge");
+			seq_printf(m, "%s_order%d %lu\n", group,
+				   (i - STREAM_FIRST_ORDER) % 10, sum);
+		}
+	}
+	return 0;
+}
+#endif
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 struct joint_state {
@@ -4774,6 +4842,12 @@ static ssize_t memory_reclaim(struct kernfs_open_file *of, char *buf,
 }
 
 static struct cftype memory_files[] = {
+#if defined(CONFIG_HERMIT) && defined(CONFIG_THP_SWAP)
+	{
+		.name = "hermit_stream",
+		.seq_show = stream_stats_show,
+	},
+#endif
 	{
 		.name = "current",
 		.flags = CFTYPE_NOT_ON_ROOT,

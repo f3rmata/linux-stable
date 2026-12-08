@@ -22,6 +22,7 @@
 #include "joint_ctl.h"
 #include "hermit_residency.h"
 #include "hermit_coalesce.h"
+#include "hermit_stream.h"
 #include "hermit_targeted.h"
 
 #if defined(CONFIG_X86_64) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
@@ -101,6 +102,7 @@ DEFINE_DEBUGFS_ATTRIBUTE(knob_fops, knob_get, knob_set, "%llu\n");
 void hermit_coalesce_init(struct dentry *root)
 {
 	targeted_init(root);
+	hermit_stream_init(root);
 	debugfs_create_file("coalesce_mode", 0600, root, &coalesce_mode, &knob_fops);
 	debugfs_create_file("coalesce_max_order", 0600, root, &coalesce_max_order, &knob_fops);
 	debugfs_create_file("coalesce_stride_min_run", 0600, root, &stride_min_run, &knob_fops);
@@ -159,6 +161,7 @@ struct window {
 	unsigned long start;
 	unsigned int nr, swapped, reserved;
 	unsigned short id;
+	bool stream;
 	struct member members[];
 };
 
@@ -205,6 +208,8 @@ static struct folio *resident(struct window *w, unsigned int i, pte_t pte)
 	if (!page || is_zero_pfn(page_to_pfn(page)) || is_zone_device_page(page))
 		return NULL;
 	old = page_folio(page);
+	if (w->stream && folio_test_swapcache(old))
+		stream_count(STREAM_CACHE_MEMBER, 1);
 	if (folio_test_large(old) || !folio_test_anon(old) || folio_test_ksm(old) ||
 	    folio_test_swapcache(old) || folio_test_writeback(old) ||
 	    !folio_test_swapbacked(old) || PageHWPoison(page) ||
@@ -444,7 +449,7 @@ notify:
 }
 
 static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
-		     unsigned int order, wait_queue_head_t *wait)
+		     unsigned int order, wait_queue_head_t *wait, bool stream)
 {
 	unsigned int nr = 1U << order, i;
 	swp_entry_t demand = pte_to_swp_entry(vmf->orig_pte);
@@ -462,6 +467,7 @@ static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
 		goto count;
 	w->slots = (void *)&w->members[nr];
 	w->vmf = vmf;
+	w->stream = stream;
 	w->si = si;
 	w->start = start;
 	w->nr = nr;
@@ -512,6 +518,18 @@ out:
 	}
 	kvfree(w);
 count:
+	if (stream && err && err != NATIVE) {
+		enum stream_event event;
+
+		switch (err) {
+		case ALLOC: case CHARGE: event = STREAM_ALLOC_FAIL; break;
+		case IO: event = STREAM_IO_FAIL; break;
+		case RACE: event = STREAM_PTE_RACE; break;
+		case DUP: case SLOT: case RESERVE: event = STREAM_SLOT_FAIL; break;
+		default: event = STREAM_SHAPE_FAIL; break;
+		}
+		stream_count(event, 1);
+	}
 	if (err)
 		this_cpu_inc(co_stats[err]);
 	if (err == NATIVE)
@@ -520,7 +538,7 @@ count:
 }
 
 int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
-		    wait_queue_head_t *wait)
+		    wait_queue_head_t *wait, bool stream)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned int mode = READ_ONCE(coalesce_mode);
@@ -538,7 +556,7 @@ int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
 	    !pte_swp_exclusive(vmf->orig_pte))
 		return 0;
 	/* A sequential boundary can still queue a PMD with Route A off. */
-	if (!sequential(vmf) || !mode)
+	if ((!stream && !sequential(vmf)) || !mode)
 		return 0;
 	/* Preserve the native extent fast path and its B1 retention. */
 	if (hermit_backend_entry_order(e) > 0)
@@ -565,7 +583,7 @@ int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
 			this_cpu_inc(co_stats[GATE]);
 			continue;
 		}
-		nr = try_order(vmf, si, order, wait);
+		nr = try_order(vmf, si, order, wait, stream);
 		if (nr)
 			return max(nr, 0);
 	}

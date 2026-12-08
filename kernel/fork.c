@@ -2035,6 +2035,9 @@ copy_process(struct pid *pid, int trace, int node,
 		goto fork_out;
 #ifdef CONFIG_HERMIT
 	p->hermit_pf_ctx = NULL;
+#if defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+	p->hermit_stream.run = 0;
+#endif
 #endif
 	p->flags &= ~PF_KTHREAD;
 	if (args->kthread)
