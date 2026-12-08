@@ -9,6 +9,7 @@
  */
 
 #include <linux/mm.h>
+#include "hermit_mthp.h"
 #include <linux/mm_inline.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
@@ -871,6 +872,7 @@ again:
 
 	mmu_notifier_invalidate_range_end(&range);
 
+	hermit_mthp_invalidate(mm);
 	return pmc_progress(pmc);
 }
 

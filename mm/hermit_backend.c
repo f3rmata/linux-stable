@@ -16,8 +16,11 @@
 #include <linux/srcu.h>
 #include <linux/swapops.h>
 #include <linux/hash.h>
+#include <linux/jiffies.h>
 #include <linux/local_lock.h>
 #include <linux/refcount.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
 #include "hermit_retain.h"
 #include "hermit_coalesce.h"
 
@@ -144,6 +147,8 @@ static atomic_long_t hermit_order_errors[PMD_ORDER + 1];
 
 #define HERMIT_LARGE_ORDER_MASK (BIT(0) | GENMASK(PMD_ORDER, 2))
 
+static void hermit_va_flush(void);
+
 int hermit_register_backend(const struct hermit_backend_ops *ops)
 {
 	int ret = 0;
@@ -191,6 +196,7 @@ void hermit_unregister_backend(const struct hermit_backend_ops *ops)
 		pool = rcu_replace_pointer(hermit_pool, NULL,
 					  lockdep_is_held(&hermit_backend_lock));
 		synchronize_rcu();
+		hermit_va_flush();
 		hermit_free_pool(pool);
 	}
 	mutex_unlock(&hermit_backend_lock);
@@ -576,6 +582,18 @@ static void hermit_free_offsets(struct hermit_pool *pool, unsigned long *offsets
 	}
 }
 
+/* One contiguous run, always inside a single shard. */
+static void hermit_free_run(struct hermit_pool *pool, unsigned long start,
+			    unsigned int nr)
+{
+	struct hermit_shard *s = &pool->shards[start >> pool->shift];
+	unsigned int pos = start & ((1UL << pool->shift) - 1);
+
+	spin_lock(&s->lock);
+	hermit_mark_free(s, pos, nr);
+	spin_unlock(&s->lock);
+}
+
 /* Callers hold swapcache folio locks or HAS_CACHE reservations across I/O.
  * For a scattered batch, install only the entries belonging to this cluster.
  * No physical lock is taken until after the metadata update is complete.
@@ -622,6 +640,428 @@ static void hermit_update_cluster(struct hermit_remote_cluster *c,
 		hermit_cluster_put(c);
 }
 
+/*
+ * VA-window remote reservation.
+ *
+ * Pages of one VA window are usually swapped out in several reclaim passes.
+ * Every pass allocates its own remote extent, so a later gather read of that
+ * window sees scattered remote offsets and issues one RDMA WR per page. This
+ * holds R contiguous remote pages for a window for T milliseconds, so later
+ * pages of the same window land next to the earlier ones.
+ *
+ * try_to_unmap_one() records (entry, mm, address) while it installs the swap
+ * PTE; hermit_prepare_entries() consumes that record and takes the next
+ * offset of the window's reservation. Only order-0 stores take part: a larger
+ * folio already gets one contiguous, order-tagged extent of its own.
+ */
+#define HERMIT_VA_SLOT_BITS	10
+#define HERMIT_VA_WINDOW_BITS	8
+#define HERMIT_VA_SLOT_TTL_NS	(1000ULL * NSEC_PER_MSEC)
+#define HERMIT_VA_SWEEP_MIN_MS	10
+#define HERMIT_VA_SWEEP_MAX_MS	1000
+
+struct hermit_va_bucket {
+	spinlock_t lock;
+	struct hlist_head head;
+};
+
+struct hermit_va_slot {
+	struct hlist_node node;
+	swp_entry_t entry;
+	u64 mm_id;
+	unsigned long address;
+	u64 stamp_ns;
+};
+
+struct hermit_va_window {
+	struct hlist_node node;
+	u64 mm_id;
+	u64 pool_gen;
+	unsigned long base;
+	unsigned long start;
+	unsigned int nr;
+	unsigned int used;
+	u64 expire_ns;
+};
+
+static struct hermit_va_bucket hermit_va_slots[1 << HERMIT_VA_SLOT_BITS];
+static struct hermit_va_bucket hermit_va_windows[1 << HERMIT_VA_WINDOW_BITS];
+static struct kmem_cache *hermit_va_slot_cache, *hermit_va_window_cache;
+static u32 hermit_va_reserve_pages, hermit_va_window_order = 2,
+	   hermit_va_reserve_ms;
+static atomic_long_t hermit_va_pages_reserved;
+
+enum hermit_va_stat {
+	HERMIT_VA_SLOT_INSERTS, HERMIT_VA_SLOT_HITS, HERMIT_VA_SLOT_MISSES,
+	HERMIT_VA_SLOT_EVICTED, HERMIT_VA_SLOT_DROPPED,
+	HERMIT_VA_TAKE_HITS, HERMIT_VA_TAKE_NEW, HERMIT_VA_TAKE_FULL,
+	HERMIT_VA_TAKE_EXPIRED, HERMIT_VA_TAKE_ALLOC_FAIL,
+	HERMIT_VA_PAGES_HANDED, HERMIT_VA_PAGES_RELEASED,
+	HERMIT_VA_NR_STATS,
+};
+
+static const char *const hermit_va_stat_names[HERMIT_VA_NR_STATS] = {
+	"slot_inserts", "slot_hits", "slot_misses", "slot_evicted",
+	"slot_dropped", "take_hits", "take_new", "take_full",
+	"take_expired", "take_alloc_fail", "pages_handed", "pages_released",
+};
+
+static atomic_long_t hermit_va_stats[HERMIT_VA_NR_STATS];
+
+static void hermit_va_sweep(struct work_struct *work);
+static DECLARE_DELAYED_WORK(hermit_va_sweep_work, hermit_va_sweep);
+
+static int __init hermit_va_early_init(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hermit_va_slots); i++) {
+		spin_lock_init(&hermit_va_slots[i].lock);
+		INIT_HLIST_HEAD(&hermit_va_slots[i].head);
+	}
+	for (i = 0; i < ARRAY_SIZE(hermit_va_windows); i++) {
+		spin_lock_init(&hermit_va_windows[i].lock);
+		INIT_HLIST_HEAD(&hermit_va_windows[i].head);
+	}
+	hermit_va_slot_cache = kmem_cache_create("hermit_va_slot",
+						 sizeof(struct hermit_va_slot), 0, 0,
+						 NULL);
+	hermit_va_window_cache = kmem_cache_create("hermit_va_window",
+						   sizeof(struct hermit_va_window), 0, 0,
+						   NULL);
+	return 0;
+}
+early_initcall(hermit_va_early_init);
+
+static unsigned int hermit_va_sweep_delay_ms(void)
+{
+	return clamp_t(unsigned int, READ_ONCE(hermit_va_reserve_ms),
+		       HERMIT_VA_SWEEP_MIN_MS, HERMIT_VA_SWEEP_MAX_MS);
+}
+
+static void hermit_va_arm_sweep(void)
+{
+	if (!delayed_work_pending(&hermit_va_sweep_work))
+		schedule_delayed_work(&hermit_va_sweep_work,
+				      msecs_to_jiffies(hermit_va_sweep_delay_ms()));
+}
+
+/* Called under the page table lock, so nothing here may sleep. */
+void hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
+			  unsigned long address)
+{
+	struct hermit_va_bucket *b;
+	struct hermit_va_slot *slot, *pos;
+	struct hlist_node *tmp;
+	u64 now;
+
+	if (!READ_ONCE(hermit_va_reserve_pages) || !hermit_va_slot_cache)
+		return;
+	now = ktime_get_mono_fast_ns();
+	slot = kmem_cache_alloc(hermit_va_slot_cache, GFP_NOWAIT | __GFP_NOWARN);
+	if (!slot) {
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_SLOT_DROPPED]);
+		return;
+	}
+	slot->entry = entry;
+	slot->mm_id = mm->context.ctx_id;
+	slot->address = address;
+	slot->stamp_ns = now;
+	b = &hermit_va_slots[hash_64(entry.val, HERMIT_VA_SLOT_BITS)];
+	spin_lock(&b->lock);
+	/* A stale record must never hand a reused slot an old address. */
+	hlist_for_each_entry_safe(pos, tmp, &b->head, node) {
+		if (pos->entry.val == entry.val)
+			goto duplicate;
+		if (now - pos->stamp_ns > HERMIT_VA_SLOT_TTL_NS) {
+			hlist_del(&pos->node);
+			kmem_cache_free(hermit_va_slot_cache, pos);
+			atomic_long_inc(&hermit_va_stats[HERMIT_VA_SLOT_EVICTED]);
+		}
+	}
+	hlist_add_head(&slot->node, &b->head);
+	spin_unlock(&b->lock);
+	atomic_long_inc(&hermit_va_stats[HERMIT_VA_SLOT_INSERTS]);
+	return;
+duplicate:
+	spin_unlock(&b->lock);
+	kmem_cache_free(hermit_va_slot_cache, slot);
+}
+EXPORT_SYMBOL_GPL(hermit_va_note_unmap);
+
+/* Frees a run the allocator still owns. The caller owns pages_reserved. */
+static void hermit_va_release(struct hermit_pool *pool, unsigned long start,
+			      unsigned int nr)
+{
+	hermit_free_run(pool, start, nr);
+	atomic_long_add(nr, &hermit_va_stats[HERMIT_VA_PAGES_RELEASED]);
+}
+
+/* Returns 0 and the remote offset when the entry takes part in a window. */
+static int hermit_va_reserve_take(struct hermit_pool *pool, swp_entry_t entry,
+				  unsigned long *offset)
+{
+	struct hermit_va_bucket *sb, *wb;
+	struct hermit_va_slot *pos;
+	struct hermit_va_window *w, *fresh;
+	unsigned long address = 0, base, start, tail_start = 0;
+	unsigned int nr, order, tail_nr = 0, held;
+	u64 mm_id = 0, now, ttl;
+	bool have = false;
+	int ret;
+
+	nr = READ_ONCE(hermit_va_reserve_pages);
+	order = READ_ONCE(hermit_va_window_order);
+	if (!pool || !nr || order > PMD_ORDER || !hermit_va_slot_cache ||
+	    !hermit_va_window_cache)
+		return -ENOENT;
+	now = ktime_get_mono_fast_ns();
+	ttl = (u64)READ_ONCE(hermit_va_reserve_ms) * NSEC_PER_MSEC;
+
+	sb = &hermit_va_slots[hash_64(entry.val, HERMIT_VA_SLOT_BITS)];
+	spin_lock(&sb->lock);
+	hlist_for_each_entry(pos, &sb->head, node)
+		if (pos->entry.val == entry.val)
+			break;
+	if (pos) {
+		if (now - pos->stamp_ns <= HERMIT_VA_SLOT_TTL_NS) {
+			mm_id = pos->mm_id;
+			address = pos->address;
+			have = true;
+		}
+		hlist_del(&pos->node);
+		kmem_cache_free(hermit_va_slot_cache, pos);
+	}
+	spin_unlock(&sb->lock);
+	if (!have) {
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_SLOT_MISSES]);
+		return -ENOENT;
+	}
+	atomic_long_inc(&hermit_va_stats[HERMIT_VA_SLOT_HITS]);
+
+	base = ALIGN_DOWN(address, (1UL << order) * PAGE_SIZE);
+	wb = &hermit_va_windows[hash_64(mm_id ^ (base >> PAGE_SHIFT),
+					HERMIT_VA_WINDOW_BITS)];
+	spin_lock(&wb->lock);
+	hlist_for_each_entry(w, &wb->head, node) {
+		if (w->mm_id != mm_id || w->base != base)
+			continue;
+		if (w->pool_gen == pool->generation && now < w->expire_ns &&
+		    w->used < w->nr) {
+			*offset = w->start + w->used++;
+			w->expire_ns = now + ttl;
+			spin_unlock(&wb->lock);
+			atomic_long_dec(&hermit_va_pages_reserved);
+			atomic_long_inc(&hermit_va_stats[HERMIT_VA_TAKE_HITS]);
+			atomic_long_inc(&hermit_va_stats[HERMIT_VA_PAGES_HANDED]);
+			return 0;
+		}
+		tail_start = w->start + w->used;
+		tail_nr = w->pool_gen == pool->generation ? w->nr - w->used : 0;
+		held = w->nr - w->used;
+		atomic_long_inc(&hermit_va_stats[w->used >= w->nr ?
+						 HERMIT_VA_TAKE_FULL :
+						 HERMIT_VA_TAKE_EXPIRED]);
+		hlist_del(&w->node);
+		kmem_cache_free(hermit_va_window_cache, w);
+		atomic_long_sub(held, &hermit_va_pages_reserved);
+		break;
+	}
+	spin_unlock(&wb->lock);
+	if (tail_nr)
+		hermit_va_release(pool, tail_start, tail_nr);
+
+	ret = hermit_alloc_extent(pool, nr, &start);
+	if (ret) {
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_TAKE_ALLOC_FAIL]);
+		return ret;
+	}
+	fresh = kmem_cache_alloc(hermit_va_window_cache,
+				  GFP_NOWAIT | __GFP_NOWARN);
+	if (!fresh) {
+		if (nr > 1)
+			hermit_va_release(pool, start + 1, nr - 1);
+		*offset = start;
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_PAGES_HANDED]);
+		return 0;
+	}
+	fresh->mm_id = mm_id;
+	fresh->pool_gen = pool->generation;
+	fresh->base = base;
+	fresh->start = start;
+	fresh->nr = nr;
+	fresh->used = 1;
+	fresh->expire_ns = now + ttl;
+
+	spin_lock(&wb->lock);
+	/* Another CPU may have opened the same window while we allocated. */
+	hlist_for_each_entry(w, &wb->head, node) {
+		if (w->mm_id != mm_id || w->base != base ||
+		    w->pool_gen != pool->generation || now >= w->expire_ns ||
+		    w->used >= w->nr)
+			continue;
+		*offset = w->start + w->used++;
+		w->expire_ns = now + ttl;
+		spin_unlock(&wb->lock);
+		kmem_cache_free(hermit_va_window_cache, fresh);
+		/* Our extent never entered pages_reserved; free it as is. */
+		hermit_va_release(pool, start, nr);
+		atomic_long_dec(&hermit_va_pages_reserved);
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_TAKE_HITS]);
+		atomic_long_inc(&hermit_va_stats[HERMIT_VA_PAGES_HANDED]);
+		return 0;
+	}
+	hlist_add_head(&fresh->node, &wb->head);
+	spin_unlock(&wb->lock);
+	atomic_long_add(nr - 1, &hermit_va_pages_reserved);
+	atomic_long_inc(&hermit_va_stats[HERMIT_VA_TAKE_NEW]);
+	atomic_long_inc(&hermit_va_stats[HERMIT_VA_PAGES_HANDED]);
+	hermit_va_arm_sweep();
+	*offset = start;
+	return 0;
+}
+
+/* Releases expired reservations. Runs under RCU so the pool stays valid. */
+static void hermit_va_sweep(struct work_struct *work)
+{
+	struct hermit_pool *pool;
+	unsigned int i;
+	u64 now = ktime_get_mono_fast_ns();
+
+	rcu_read_lock();
+	pool = rcu_dereference(hermit_pool);
+	for (i = 0; i < ARRAY_SIZE(hermit_va_windows); i++) {
+		struct hermit_va_bucket *b = &hermit_va_windows[i];
+		struct hermit_va_window *w;
+		struct hlist_node *tmp;
+
+		spin_lock(&b->lock);
+		hlist_for_each_entry_safe(w, tmp, &b->head, node) {
+			unsigned long tail_start = w->start + w->used;
+			unsigned int tail_nr = w->nr - w->used;
+			bool live = pool && w->pool_gen == pool->generation;
+
+			if (live && now < w->expire_ns)
+				continue;
+			hlist_del(&w->node);
+			kmem_cache_free(hermit_va_window_cache, w);
+			if (live && tail_nr) {
+				hermit_free_run(pool, tail_start, tail_nr);
+				atomic_long_add(tail_nr,
+						&hermit_va_stats[HERMIT_VA_PAGES_RELEASED]);
+			}
+			atomic_long_sub(tail_nr, &hermit_va_pages_reserved);
+		}
+		spin_unlock(&b->lock);
+	}
+	rcu_read_unlock();
+	if (READ_ONCE(hermit_va_reserve_pages) ||
+	    atomic_long_read(&hermit_va_pages_reserved) > 0)
+		hermit_va_arm_sweep();
+}
+
+/* The pool is gone: drop every record without touching the allocator. */
+static void hermit_va_flush(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hermit_va_windows); i++) {
+		struct hermit_va_bucket *b = &hermit_va_windows[i];
+		struct hermit_va_window *w;
+		struct hlist_node *tmp;
+
+		spin_lock(&b->lock);
+		hlist_for_each_entry_safe(w, tmp, &b->head, node) {
+			atomic_long_sub(w->nr - w->used,
+					&hermit_va_pages_reserved);
+			hlist_del(&w->node);
+			kmem_cache_free(hermit_va_window_cache, w);
+		}
+		spin_unlock(&b->lock);
+	}
+}
+
+static int hermit_va_stats_show(struct seq_file *m, void *v)
+{
+	int i;
+
+	for (i = 0; i < HERMIT_VA_NR_STATS; i++)
+		seq_printf(m, "%s %ld\n", hermit_va_stat_names[i],
+			   atomic_long_read(&hermit_va_stats[i]));
+	seq_printf(m, "pages_reserved %ld\n",
+		   atomic_long_read(&hermit_va_pages_reserved));
+	seq_printf(m, "reserve_pages %u\nwindow_order %u\nreserve_ms %u\n",
+		   READ_ONCE(hermit_va_reserve_pages),
+		   READ_ONCE(hermit_va_window_order),
+		   READ_ONCE(hermit_va_reserve_ms));
+	return 0;
+}
+
+static int hermit_va_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hermit_va_stats_show, NULL);
+}
+
+static ssize_t hermit_va_stats_reset(struct file *file, const char __user *buf,
+				     size_t len, loff_t *pos)
+{
+	unsigned int val;
+	int i;
+
+	if (kstrtouint_from_user(buf, len, 0, &val) || val)
+		return -EINVAL;
+	for (i = 0; i < HERMIT_VA_NR_STATS; i++)
+		atomic_long_set(&hermit_va_stats[i], 0);
+	return len;
+}
+
+static const struct file_operations hermit_va_stats_fops = {
+	.open = hermit_va_stats_open, .read = seq_read,
+	.write = hermit_va_stats_reset, .llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int hermit_va_knob_set(void *data, u64 value)
+{
+	u32 *knob = data;
+	u32 nr = READ_ONCE(hermit_va_reserve_pages);
+	u32 order = READ_ONCE(hermit_va_window_order);
+
+	if (knob == &hermit_va_window_order) {
+		if (value != 2 && value != 4 && value != 9)
+			return -EINVAL;
+		if (nr && nr > (1U << value))
+			return -EINVAL;
+	} else if (knob == &hermit_va_reserve_pages) {
+		if (value > (1U << order))
+			return -EINVAL;
+	} else if (!value || value > 3600000) {
+		return -EINVAL;
+	}
+	WRITE_ONCE(*knob, value);
+	return 0;
+}
+
+static int hermit_va_knob_get(void *data, u64 *value)
+{
+	*value = READ_ONCE(*(u32 *)data);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(hermit_va_knob_fops, hermit_va_knob_get,
+			 hermit_va_knob_set, "%llu\n");
+
+static void hermit_va_debugfs_init(struct dentry *root)
+{
+	debugfs_create_file("va_reserve_pages", 0600, root,
+			    &hermit_va_reserve_pages, &hermit_va_knob_fops);
+	debugfs_create_file("va_reserve_window_order", 0600, root,
+			    &hermit_va_window_order, &hermit_va_knob_fops);
+	debugfs_create_file("va_reserve_ms", 0600, root,
+			    &hermit_va_reserve_ms, &hermit_va_knob_fops);
+	debugfs_create_file("va_reserve_stats", 0600, root, NULL,
+			    &hermit_va_stats_fops);
+}
+
 /* Pin every destination before allocating the extent. After allocation no
  * installation step can fail, including for an unaligned or scattered batch.
  */
@@ -652,7 +1092,11 @@ static int hermit_prepare_entries(swp_entry_t entry, unsigned int nr,
 	}
 	rcu_read_lock();
 	pool = rcu_dereference(hermit_pool);
-	ret = hermit_alloc_extent(pool, nr, &start);
+	ret = -ENOENT;
+	if (nr == 1 && !batch)
+		ret = hermit_va_reserve_take(pool, entry, &start);
+	if (ret)
+		ret = hermit_alloc_extent(pool, nr, &start);
 	if (!ret) {
 		for (i = 0; i < n; i++) {
 			swp_entry_t e = hermit_entry_offset(entry, done);
@@ -1087,6 +1531,7 @@ int hermit_backend_debugfs_init(struct dentry *root)
 {
 	hermit_retain_init(root);
 	hermit_coalesce_init(root);
+	hermit_va_debugfs_init(root);
 	debugfs_create_file("remote_order_mask", 0600, root, NULL,
 			    &hermit_order_mask_fops);
 	debugfs_create_file("effective_order_mask", 0400, root, NULL,

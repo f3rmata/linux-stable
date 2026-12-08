@@ -6,6 +6,7 @@
 
 struct folio;
 struct dentry;
+struct mm_struct;
 struct hermit_backend_ops;
 
 #define HERMIT_BATCH_MAX 16
@@ -84,5 +85,8 @@ void hermit_backend_invalidate(swp_entry_t entry);
 void hermit_backend_account(unsigned int order, bool store, bool fallback,
 			    int error);
 int hermit_backend_debugfs_init(struct dentry *root);
+/* Records (entry, address) while try_to_unmap_one() installs a swap PTE. */
+void hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
+			  unsigned long address);
 
 #endif

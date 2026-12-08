@@ -8,6 +8,7 @@
  *  Rewritten to use page cache, (C) 1998 Stephen Tweedie
  */
 #include <linux/hermit_adc.h>
+#include "hermit_mthp.h"
 #include <linux/mm.h>
 #include <linux/gfp.h>
 #include <linux/kernel_stat.h>
@@ -403,6 +404,8 @@ void swap_update_readahead(struct folio *folio, struct vm_area_struct *vma,
 	}
 
 	if (readahead) {
+		if (vma && hermit_mthp_tracking() && hermit_mthp_feedback_enabled())
+			hermit_mthp_ra_hit(vma->vm_mm, addr);
 		count_vm_event(SWAP_RA_HIT);
 		if (!vma || !vma_ra)
 			atomic_inc(&swapin_readahead_hits);

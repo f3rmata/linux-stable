@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Partial-resident swap-in into an exclusively owned, PTE-mapped folio. */
 #include <linux/debugfs.h>
+#include "hermit_mthp.h"
 #include <linux/hermit_backend.h>
 #include <linux/highmem.h>
 #include <linux/huge_mm.h>
@@ -24,7 +25,10 @@
 #include "hermit_coalesce.h"
 #include "hermit_targeted.h"
 
-#if defined(CONFIG_X86_64) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+#if defined(CONFIG_HERMIT) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+#define CREATE_TRACE_POINTS
+#include <trace/events/hermit_mthp.h>
+
 static u32 coalesce_mode __read_mostly = 1, coalesce_max_order __read_mostly = 4;
 static u32 stride_min_run __read_mostly = 12, stride_max_gap __read_mostly = 16;
 
@@ -143,6 +147,7 @@ static bool sequential(struct vm_fault *vmf)
 struct member {
 	pte_t pte;
 	struct folio *locked;
+	bool lock_owner;
 };
 
 struct slot {
@@ -158,6 +163,7 @@ struct window {
 	struct slot *slots;
 	unsigned long start;
 	unsigned int nr, swapped, reserved;
+	bool resident_only;
 	unsigned short id;
 	struct member members[];
 };
@@ -205,10 +211,13 @@ static struct folio *resident(struct window *w, unsigned int i, pte_t pte)
 	if (!page || is_zero_pfn(page_to_pfn(page)) || is_zone_device_page(page))
 		return NULL;
 	old = page_folio(page);
-	if (folio_test_large(old) || !folio_test_anon(old) || folio_test_ksm(old) ||
+	if ((folio_test_large(old) && (!w->resident_only ||
+	    folio_nr_pages(old) >= w->nr ||
+	    folio_page_idx(old, page) != i % folio_nr_pages(old))) ||
+	    !folio_test_anon(old) || folio_test_ksm(old) ||
 	    folio_test_swapcache(old) || folio_test_writeback(old) ||
 	    !folio_test_swapbacked(old) || PageHWPoison(page) ||
-	    folio_mapcount(old) != 1 || !PageAnonExclusive(page) ||
+	    folio_mapcount(old) != folio_nr_pages(old) || !PageAnonExclusive(page) ||
 	    mem_cgroup_id(folio_memcg(old)) != w->id)
 		return NULL;
 	return old;
@@ -329,8 +338,13 @@ static enum co_event revalidate(struct window *w, pte_t *pt)
 		if (!pte_present(p) || pte_pfn(p) != pte_pfn(m->pte))
 			return RACE;
 		old = resident(w, i, p);
-		if (!old || !folio_trylock(old))
+		if (!old)
 			return BUSY;
+		if (!i || old != w->members[i - 1].locked) {
+			if (!folio_trylock(old))
+				return BUSY;
+			m->lock_owner = true;
+		}
 		m->locked = old;
 		if (resident(w, i, p) != old)
 			return BUSY;
@@ -392,9 +406,23 @@ static enum co_event install(struct window *w, void *shadow)
 		struct member *m = &w->members[i];
 		if (!m->locked)
 			continue;
-		copy_highpage(folio_page(new, i), &m->locked->page);
+		if (copy_mc_user_highpage(folio_page(new, i), pte_page(m->pte),
+					  w->start + i * PAGE_SIZE, vma) > 0) {
+			for (unsigned int j = 0; j < w->nr; j++)
+				if (w->members[j].locked)
+					set_pte_at(mm, w->start + j * PAGE_SIZE, pt + j,
+						   w->members[j].pte);
+			err = IO;
+			goto unlock;
+		}
+	}
+	for (i = 0; i < w->nr; i++) {
+		struct member *m = &w->members[i];
+
+		if (!m->locked)
+			continue;
 		dirty |= pte_dirty(m->pte) || folio_test_dirty(m->locked);
-		folio_remove_rmap_pte(m->locked, &m->locked->page, vma);
+		folio_remove_rmap_pte(m->locked, pte_page(m->pte), vma);
 	}
 	folio_mark_uptodate(new);
 	if (dirty)
@@ -423,6 +451,9 @@ static enum co_event install(struct window *w, void *shadow)
 				p = pte_mkwrite(p, vma);
 			if (addr != vmf->address)
 				p = pte_mkold(p);
+			if (addr != vmf->address && hermit_mthp_tracking() &&
+			    hermit_mthp_feedback_enabled())
+				hermit_mthp_prefetched(mm, addr, page_to_pfn(page));
 		}
 		set_pte_at(mm, addr, pt + i, p);
 	}
@@ -434,13 +465,173 @@ unlock:
 		/* On abort PTL is our only lifetime protection. On success
 		 * we still own the old PTE's reference outside the lock.
 		 */
-		if (err)
+		if (err && w->members[i].lock_owner)
 			folio_unlock(w->members[i].locked);
 	}
 	pte_unmap_unlock(pt, ptl);
 notify:
 	mmu_notifier_invalidate_range_end(&range);
 	return err;
+}
+
+static void release_old(struct window *w)
+{
+	for (unsigned int i = 0; i < w->nr; i++) {
+		struct member *m = &w->members[i];
+
+		if (!m->locked)
+			continue;
+		if (m->lock_owner)
+			folio_unlock(m->locked);
+		folio_put(m->locked);
+	}
+}
+
+/* Called under mmap_read_lock. Snapshot and consume the young bits under
+ * PTL. The second walk in install() revalidates PFNs, ownership and pins.
+ */
+enum hermit_collapse_result
+hermit_mthp_collapse(struct vm_area_struct *vma, unsigned long addr,
+		     unsigned int order, bool recheck, unsigned long since_jiffies)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned int n = BIT(order), i;
+	struct vm_fault vmf = { .vma = vma, .address = addr };
+	struct window *w;
+	struct mem_cgroup *cg;
+	unsigned long young = 0;
+	spinlock_t *ptl;
+	pte_t *pt;
+	enum hermit_collapse_result collapse = HERMIT_COLLAPSE_NONE;
+	enum hermit_recheck_miss miss = HERMIT_MISS_OTHER;
+	bool checked_density = false;
+	enum hermit_density density;
+	const char *result = "vma";
+	gfp_t gfp = GFP_TRANSHUGE_LIGHT | __GFP_NOWARN;
+
+	if (!vma_is_anonymous(vma) || !vma->anon_vma ||
+	    vma->vm_flags & (VM_SHARED | VM_LOCKED_MASK | VM_SPECIAL | VM_MERGEABLE |
+			     VM_DROPPABLE | VM_HUGETLB) || userfaultfd_armed(vma) ||
+	    mem_cgroup_disabled() || mm_has_notifiers(mm))
+		goto report;
+	vmf.pmd = mm_find_pmd(mm, addr);
+	if (!vmf.pmd || pmd_trans_huge(pmdp_get_lockless(vmf.pmd))) {
+		result = vmf.pmd ? "huge_pmd" : "no_pmd";
+		goto report;
+	}
+	w = kzalloc(struct_size(w, members, n), GFP_NOWAIT);
+	if (!w) {
+		result = "metadata_alloc";
+		goto report;
+	}
+	w->vmf = &vmf;
+	w->start = addr;
+	w->nr = n;
+	w->resident_only = true;
+	cg = get_mem_cgroup_from_mm(mm);
+	w->id = mem_cgroup_id(cg);
+	pt = pte_offset_map_lock(mm, vmf.pmd, addr, &ptl);
+	if (!pt) {
+		result = "no_ptl";
+		goto out;
+	}
+	for (i = 0; i < n; i++) {
+		pte_t p = ptep_get(pt + i);
+
+		if (!pte_present(p)) {
+			miss = HERMIT_MISS_PTE;
+			result = "pte_missing";
+			break;
+		}
+		if (!resident(w, i, p)) {
+			if (recheck || trace_hermit_mthp_scan_enabled()) {
+				struct page *page = pte_special(p) ? NULL :
+					vm_normal_page(vma, addr + i * PAGE_SIZE, p);
+				unsigned int j;
+
+				result = "present_other";
+				if (page && folio_nr_pages(page_folio(page)) >= n) {
+					miss = HERMIT_MISS_LARGE;
+					result = "present_large";
+				}
+				for (j = i + 1; j < n; j++) {
+					if (!pte_present(ptep_get(pt + j))) {
+						miss = HERMIT_MISS_PTE;
+						result = "pte_missing";
+						break;
+					}
+				}
+			}
+			break;
+		}
+		w->members[i].pte = p;
+	}
+	if (i == n) {
+		struct folio *last = NULL;
+
+		for (i = 0; i < n; i++) {
+			struct folio *folio = page_folio(pte_page(w->members[i].pte));
+			unsigned long va = addr + i * PAGE_SIZE;
+
+			if (folio != last) {
+				joint_before_clear(folio, vma, va, pt + i);
+				last = folio;
+			}
+			if (ptep_test_and_clear_young(vma, va, pt + i)) {
+				hermit_mthp_young(mm, va, pte_pfn(w->members[i].pte));
+				young |= BIT(i);
+			}
+		}
+	}
+	pte_unmap_unlock(pt, ptl);
+	if (i != n)
+		goto out;
+	checked_density = true;
+	density = hermit_mthp_dense(mm, addr, order, young, recheck, since_jiffies);
+	if (density != HERMIT_CONFIRMED) {
+		if (density == HERMIT_FIRST_DENSE)
+			collapse = HERMIT_COLLAPSE_FIRST_DENSE;
+		result = density == HERMIT_SPARSE ? "sparse" :
+			 density == HERMIT_COOLDOWN ? "cooldown" : "first_dense";
+		goto out;
+	}
+	result = "folio_alloc";
+	w->new = vma_alloc_folio(gfp, order, vma, addr);
+	if (!w->new)
+		goto out;
+	__folio_set_locked(w->new);
+	__folio_set_swapbacked(w->new);
+	if (mem_cgroup_charge(w->new, mm, gfp) || folio_memcg(w->new) != cg) {
+		result = "charge";
+	} else if (install(w, NULL)) {
+		result = "install";
+	} else {
+		result = "merged";
+		release_old(w);
+		hermit_mthp_merged(mm, addr, order, young != 0);
+		collapse = HERMIT_COLLAPSE_MERGED;
+	}
+	folio_unlock(w->new);
+	folio_put(w->new);
+out:
+	/* A successful install already invalidated every old translation. */
+	if (young && collapse != HERMIT_COLLAPSE_MERGED)
+		flush_tlb_range(vma, addr, addr + n * PAGE_SIZE);
+	mem_cgroup_put(cg);
+	kfree(w);
+report:
+	if (recheck && !checked_density)
+		hermit_mthp_recheck_miss(mm, addr, order, miss);
+	if (trace_hermit_mthp_scan_enabled()) {
+		char buf[HERMIT_MTHP_SCAN_RESULT_LEN];
+
+		if (recheck) {
+			snprintf(buf, sizeof(buf), "recheck_%s", result);
+			result = buf;
+		}
+		trace_hermit_mthp_scan(mm, addr, order, result);
+	}
+	return collapse;
 }
 
 static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
@@ -496,11 +687,7 @@ static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
 	if (w->reserved)
 		wake_up(wait);
 	if (!err) {
-		for (i = 0; i < nr; i++)
-			if (w->members[i].locked) {
-				folio_unlock(w->members[i].locked);
-				folio_put(w->members[i].locked);
-			}
+		release_old(w);
 		this_cpu_add(co_stats[PRESENT_PAGES], nr - w->swapped);
 		this_cpu_add(co_stats[SWAP_PAGES], w->swapped);
 		this_cpu_inc(co_stats[order == 2 ? OK2 : order == 4 ? OK4 : OK9]);

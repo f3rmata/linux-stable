@@ -26,11 +26,13 @@
  */
 
 #include <linux/hermit_adc.h>
+#include <linux/hermit_backend.h>
 #include <linux/cgroup-defs.h>
 #include <linux/page_counter.h>
 #include <linux/memcontrol.h>
 #include <linux/cgroup.h>
 #include <linux/cpuset.h>
+#include <linux/hash.h>
 #include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/hugetlb.h>
@@ -75,6 +77,7 @@
 
 #include <linux/uaccess.h>
 
+#ifdef CONFIG_MEMCG
 #define CREATE_TRACE_POINTS
 #include <trace/events/memcg.h>
 #undef CREATE_TRACE_POINTS
@@ -525,15 +528,28 @@ struct memcg_vmstats_percpu {
 } ____cacheline_aligned;
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+struct joint_history {
+	u64 epoch;
+	unsigned long expires, refaults;
+	unsigned int singles;
+};
+
 struct joint_state {
 	/* One atomic addition per harvest. Subtract snapshots before decoding. */
 	atomic64_t packed[10], activity, explorations, hits;
 	u64 previous[10], previous_activity;
 	u64 cap9_since_ns;
+	atomic64_t events[J_NR_EVENTS], predict_trim, predict_hit, predict_miss;
+	atomic64_t stream_relax;
+	atomic64_t task_stream_admit;
+	spinlock_t history_lock;
+	struct joint_history history[10];
 	unsigned long next, last_max;
+	unsigned long dense_until, relax_pause_until;
 	atomic_t updating;
 	int rho[10];
 	unsigned int switches, dense_windows;
+	u8 stream_windows;
 };
 #endif
 
@@ -3892,9 +3908,10 @@ static struct mem_cgroup *mem_cgroup_alloc(struct mem_cgroup *parent)
 		goto fail;
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
-	memcg->hermit_order_cap = 9;
-	memcg->vmstats->joint.cap9_since_ns = ktime_get_ns();
-	memcg->vmstats->joint.next = jiffies + msecs_to_jiffies(250);
+	memcg->hermit_order_cap = 2;
+	memcg->vmstats->joint.cap9_since_ns = 0;
+	spin_lock_init(&memcg->vmstats->joint.history_lock);
+	memcg->vmstats->joint.next = jiffies + msecs_to_jiffies(50);
 	memset(memcg->vmstats->joint.rho, -1, sizeof(memcg->vmstats->joint.rho));
 #endif
 
@@ -4996,6 +5013,43 @@ bool hermit_reserve_reject(struct mm_struct *mm, swp_entry_t entry,
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 unsigned int joint_ctl_enable;
 
+static bool joint_deadline_active(unsigned long until)
+{
+	return until && time_before(jiffies, until);
+}
+
+bool joint_folio_dense_stream(struct folio *folio)
+{
+	struct mem_cgroup *memcg;
+	unsigned long until = 0;
+
+	if (!joint_enabled())
+		return false;
+	rcu_read_lock();
+	memcg = folio_memcg(folio);
+	if (memcg && memcg->vmstats)
+		until = READ_ONCE(memcg->vmstats->joint.dense_until);
+	rcu_read_unlock();
+	return joint_deadline_active(until);
+}
+
+static u32 joint_relax_mode(struct joint_state *s)
+{
+	if (!joint_deadline_active(READ_ONCE(s->dense_until)) ||
+	    joint_deadline_active(READ_ONCE(s->relax_pause_until)))
+		return 0;
+	return READ_ONCE(joint_stream_relax_mode);
+}
+
+static void joint_charge_failed(struct mem_cgroup *memcg, struct folio *folio)
+{
+	struct joint_state *s = &memcg->vmstats->joint;
+
+	if (joint_enabled() && folio_order(folio) >= 2 &&
+	    (joint_relax_mode(s) || READ_ONCE(joint_task_stream_runs)))
+		WRITE_ONCE(s->relax_pause_until, jiffies + msecs_to_jiffies(250));
+}
+
 u64 joint_cap9_since_ns(struct mem_cgroup *memcg)
 {
 	u64 since = smp_load_acquire(&memcg->vmstats->joint.cap9_since_ns);
@@ -5023,6 +5077,63 @@ void joint_record(struct folio *folio, unsigned int nr, unsigned int young)
 	rcu_read_unlock();
 }
 
+void joint_count(struct folio *folio, enum joint_event event)
+{
+	struct mem_cgroup *cg;
+
+	rcu_read_lock();
+	cg = folio_memcg(folio);
+	if (cg)
+		atomic64_inc(&cg->vmstats->joint.events[event]);
+	rcu_read_unlock();
+}
+
+static bool joint_history_fresh(struct joint_history *h, u64 epoch,
+				unsigned long refaults)
+{
+	return epoch && h->epoch == epoch && h->refaults == refaults &&
+	       time_before(jiffies, h->expires);
+}
+
+bool joint_predict_ready(struct mem_cgroup *cg, unsigned int order, u64 epoch)
+{
+	struct joint_state *s = &cg->vmstats->joint;
+	struct joint_history *h = &s->history[order];
+	unsigned long refaults = memcg_page_state(cg, WORKINGSET_REFAULT_ANON);
+	bool ready;
+
+	spin_lock(&s->history_lock);
+	ready = h->singles == 4 && joint_history_fresh(h, epoch, refaults);
+	spin_unlock(&s->history_lock);
+	return ready;
+}
+
+/* Score the forecast made at installation on an actual full-size read. */
+void joint_predict_observe(struct folio *folio, u64 epoch, bool predicted,
+			   bool single)
+{
+	struct mem_cgroup *cg = folio_memcg(folio);
+	struct joint_state *s;
+	struct joint_history *h;
+	unsigned long refaults;
+
+	if (!cg || !epoch || epoch != joint_predict_epoch())
+		return;
+	s = &cg->vmstats->joint;
+	h = &s->history[folio_order(folio)];
+	refaults = memcg_page_state(cg, WORKINGSET_REFAULT_ANON);
+	spin_lock(&s->history_lock);
+	if (!joint_history_fresh(h, epoch, refaults))
+		h->singles = 0;
+	h->singles = single ? min(h->singles + 1, 4U) : 0;
+	h->epoch = epoch;
+	h->expires = jiffies + HZ;
+	h->refaults = refaults;
+	if (predicted)
+		atomic64_inc(single ? &s->predict_hit : &s->predict_miss);
+	spin_unlock(&s->history_lock);
+}
+
 void joint_explored(struct folio *folio)
 {
 	struct mem_cgroup *memcg = folio_memcg(folio);
@@ -5046,6 +5157,52 @@ static void joint_fault(struct joint_state *s, struct vm_fault *vmf, bool tight)
 		atomic64_add((1ULL << 40) + ((u64)tight << 20) + forward, &s->activity);
 }
 
+#define JOINT_TASK_STREAM_BITS 9
+struct joint_task_stream {
+	pid_t tid;
+	u8 run;
+	struct mm_struct *mm;
+	unsigned long last_addr;
+	unsigned long last_reg;
+};
+static struct joint_task_stream joint_task_streams[1 << JOINT_TASK_STREAM_BITS];
+
+/* Slots may collide. The mm pointer is only used as an identity cookie. */
+static bool joint_task_stream_check(struct mm_struct *mm, unsigned long addr)
+{
+	u32 need = READ_ONCE(joint_task_stream_runs);
+	pid_t tid = current->pid;
+	unsigned long reg = addr >> (PAGE_SHIFT + 4);
+	struct joint_task_stream *e;
+	unsigned long last_reg;
+	u8 run = 0;
+
+	if (!need)
+		return false;
+	e = &joint_task_streams[hash_32((u32)tid, JOINT_TASK_STREAM_BITS)];
+	if (READ_ONCE(e->tid) != tid || READ_ONCE(e->mm) != mm) {
+		WRITE_ONCE(e->tid, tid);
+		WRITE_ONCE(e->mm, mm);
+	} else {
+		unsigned long last_addr = READ_ONCE(e->last_addr);
+
+		last_reg = READ_ONCE(e->last_reg);
+		if (reg == last_reg && addr >= last_addr) {
+			WRITE_ONCE(e->last_addr, addr);
+			return READ_ONCE(e->run) >= need;
+		}
+		if (addr > last_addr && addr - last_addr <= PMD_SIZE && reg > last_reg) {
+			run = READ_ONCE(e->run);
+			if (run < 15)
+				run++;
+		}
+	}
+	WRITE_ONCE(e->last_addr, addr);
+	WRITE_ONCE(e->last_reg, reg);
+	WRITE_ONCE(e->run, run);
+	return run >= need;
+}
+
 /* Only the elected fault drains the window. Other faults never wait. */
 static void joint_tick(struct mem_cgroup *memcg, struct joint_state *s)
 {
@@ -5053,19 +5210,20 @@ static void joint_tick(struct mem_cgroup *memcg, struct joint_state *s)
 	unsigned int cap, next_cap, up, seen, k;
 	u64 delta, current_activity, n;
 	bool tight, stream, pressure;
+	bool stream_ok, dense_active;
 
 	if (time_before(now, READ_ONCE(s->next)) ||
 	    atomic_cmpxchg_acquire(&s->updating, 0, 1))
 		return;
 	if (time_before(now, READ_ONCE(s->next)))
 		goto release;
-	WRITE_ONCE(s->next, now + msecs_to_jiffies(250));
 	cap = READ_ONCE(memcg->hermit_order_cap);
 	up = cap ? min(cap + 1, 9U) : 2;
 	current_activity = atomic64_read(&s->activity);
 	delta = current_activity - s->previous_activity;
 	s->previous_activity = current_activity;
 	n = delta >> 40;
+	WRITE_ONCE(s->next, now + msecs_to_jiffies(n < 4 ? 50 : 250));
 	tight = n >= 4 && ((delta >> 20) & GENMASK(19, 0)) * 2 > n;
 	stream = n >= 4 && (delta & GENMASK(19, 0)) * 100 >= n * 85;
 	events = atomic_long_read(&memcg->memory_events[MEMCG_MAX]);
@@ -5093,9 +5251,20 @@ static void joint_tick(struct mem_cgroup *memcg, struct joint_state *s)
 	} else if (!seen && tight && !stream && cap) {
 		next_cap = cap <= 2 ? 0 : max_t(int, 2, (int)cap - 2);
 	}
-	if (next_cap == cap && cap < 9 && !tight &&
-	    (s->rho[up] >= 7500 || (stream && (!seen || s->rho[seen] >= 7500)))) {
-		if (++s->dense_windows >= 4)
+	stream_ok = stream && (!seen || s->rho[seen] >= 7500) && next_cap >= cap;
+	if (stream_ok) {
+		if (s->stream_windows < 2)
+			WRITE_ONCE(s->stream_windows, s->stream_windows + 1);
+		if (s->stream_windows >= 1)
+			WRITE_ONCE(s->dense_until, now + msecs_to_jiffies(500));
+	} else {
+		WRITE_ONCE(s->stream_windows, 0);
+		WRITE_ONCE(s->dense_until, 0);
+	}
+	dense_active = s->stream_windows >= 2;
+	if (next_cap == cap && cap < 9 && (dense_active || !tight) &&
+	    (s->rho[up] >= 7500 || stream_ok)) {
+		if (++s->dense_windows >= (dense_active ? 1 : 4))
 			next_cap = up;
 	} else {
 		s->dense_windows = 0;
@@ -5114,48 +5283,112 @@ release:
 	atomic_set_release(&s->updating, 0);
 }
 
-unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
-			   unsigned long orders, unsigned long reserve,
-			   unsigned int *explore)
+static unsigned long joint_margin_mask(unsigned long margin, unsigned long reserve)
 {
-	struct mem_cgroup *memcg;
-	struct page_counter *c;
-	struct joint_state *s;
-	unsigned long margin = ULONG_MAX;
-	unsigned int cap, up;
+	if (margin <= reserve)
+		return 0;
+	return GENMASK(ilog2(margin - reserve), 0);
+}
 
-	if (mem_cgroup_disabled())
-		return orders;
-	memcg = swapin_charge_target(vmf->vma->vm_mm, entry);
-	s = &memcg->vmstats->joint;
+static bool joint_memory_margin(struct mem_cgroup *memcg, unsigned long *margin)
+{
+	struct page_counter *c;
+	bool bounded = false;
+
+	*margin = ULONG_MAX;
 	for (c = &memcg->memory; c; c = c->parent) {
 		unsigned long max = READ_ONCE(c->max), used;
 
 		if (max == PAGE_COUNTER_MAX)
 			continue;
+		bounded = true;
 		used = page_counter_read(c);
-		margin = min(margin, max > used ? max - used : 0UL);
+		*margin = min(*margin, max > used ? max - used : 0UL);
 	}
+	return bounded;
+}
+
+unsigned long joint_anon_orders(struct vm_area_struct *vma, unsigned long orders)
+{
+	struct mem_cgroup *memcg;
+	unsigned long margin;
+
+	if (likely(!READ_ONCE(joint_anon_cap_enable) || !joint_enabled()) ||
+	    mem_cgroup_disabled())
+		return orders;
+
+	memcg = get_mem_cgroup_from_mm(vma->vm_mm);
+	if (joint_memory_margin(memcg, &margin)) {
+		unsigned long reserve = READ_ONCE(reserve_gate_pages) ?: 512;
+		unsigned int cap = READ_ONCE(memcg->hermit_order_cap);
+
+		orders &= (BIT(cap + 1) - 1) & ~BIT(1);
+		if (!joint_relax_mode(&memcg->vmstats->joint))
+			orders &= joint_margin_mask(margin, reserve);
+	}
+	css_put(&memcg->css);
+	return orders;
+}
+
+unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
+			   unsigned long orders, unsigned long reserve,
+			   unsigned int *explore)
+{
+	struct mem_cgroup *memcg;
+	struct joint_state *s;
+	unsigned long margin;
+	unsigned long strict_orders;
+	unsigned int original_cap, cap, up;
+	bool task_stream;
+	u32 mode = 0;
+
+	if (mem_cgroup_disabled())
+		return orders;
+	memcg = swapin_charge_target(vmf->vma->vm_mm, entry);
+	s = &memcg->vmstats->joint;
+	joint_memory_margin(memcg, &margin);
 	joint_fault(s, vmf, margin < reserve);
 	joint_tick(memcg, s);
-	cap = READ_ONCE(memcg->hermit_order_cap);
+	original_cap = READ_ONCE(memcg->hermit_order_cap);
+	cap = original_cap;
 	up = cap ? cap + 1 : 2;
+	task_stream = joint_task_stream_check(vmf->vma->vm_mm, vmf->address) &&
+		      !joint_deadline_active(READ_ONCE(s->relax_pause_until));
 	/* Explore at most one rung. Expected extra pages per eligible fault
 	 * are <= 1/128 of the current admitted size, including at order 0.
 	 */
-	if (up <= 9 && (orders & BIT(up)) && margin >= reserve &&
-	    margin - reserve >= BIT(up) &&
-	    !get_random_u32_below(cap ? 128 : 384)) {
+	if (task_stream) {
+		cap = 9;
+	} else if (up <= 9 && (orders & BIT(up)) && margin >= reserve &&
+		   margin - reserve >= BIT(up) &&
+		   !get_random_u32_below(cap ? 128 : 384)) {
 		*explore = up;
 		cap = up;
 		atomic64_inc(&s->explorations);
 	}
-	if (margin <= reserve)
+	orders &= (BIT(cap + 1) - 1) & ~BIT(1);
+	strict_orders = orders & joint_margin_mask(margin, reserve);
+	if (orders != strict_orders)
+		mode = task_stream ? READ_ONCE(joint_stream_relax_mode) : joint_relax_mode(s);
+	if (!mode)
+		orders = strict_orders;
+	else if (mode == 1)
+		orders &= joint_margin_mask(margin, min(reserve, 64UL));
+	if (unlikely(READ_ONCE(joint_predict_since_ns)) && orders &&
+	    !*explore &&
+	    !(vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_UNSHARE)) &&
+	    joint_predict_ready(memcg, __fls(orders), joint_predict_epoch()) &&
+	    hermit_backend_entry_remote(entry) && get_random_u32_below(8)) {
+		/* Leave one in eight eligible reads intact for validation. */
 		orders = 0;
-	else
-		cap = min_t(unsigned int, cap, ilog2(margin - reserve));
+		atomic64_inc(&s->predict_trim);
+	}
+	if (orders & ~strict_orders)
+		atomic64_inc(&s->stream_relax);
+	if (task_stream && ((orders >> (original_cap + 1)) || (orders & ~strict_orders)))
+		atomic64_inc(&s->task_stream_admit);
 	css_put(&memcg->css);
-	return orders & (BIT(cap + 1) - 1) & ~BIT(1);
+	return orders;
 }
 
 int joint_stats_show(struct seq_file *m, void *unused)
@@ -5166,9 +5399,18 @@ int joint_stats_show(struct seq_file *m, void *unused)
 	seq_puts(m, "id cap switches explorations hits");
 	for (k = 2; k <= 9; k++)
 		seq_printf(m, " rho%d_bp packed%d", k, k);
-	seq_putc(m, '\n');
+	seq_puts(m, " tagged harvest_attempt harvest_ok harvest_reject");
+	seq_puts(m, " reject_range reject_mapcount reject_pfn reject_notag");
+	seq_puts(m, " reject_uncertain cancelled delayed_queued delayed_ok");
+	seq_puts(m, " predict_trim predict_hit predict_miss stream_relax dense_active task_stream_admit\n");
 	while ((cg = mem_cgroup_iter(NULL, cg, NULL))) {
 		struct joint_state *s = &cg->vmstats->joint;
+		u64 count[J_NR_EVENTS], reject;
+
+		for (k = 0; k < J_NR_EVENTS; k++)
+			count[k] = atomic64_read(&s->events[k]);
+		reject = count[J_RANGE] + count[J_MAPCOUNT] + count[J_PFN] +
+			 count[J_NOTAG] + count[J_UNCERTAIN];
 
 		seq_printf(m, "%llu %u %u %lld %lld", cgroup_id(cg->css.cgroup),
 			   READ_ONCE(cg->hermit_order_cap), READ_ONCE(s->switches),
@@ -5176,9 +5418,23 @@ int joint_stats_show(struct seq_file *m, void *unused)
 		for (k = 2; k <= 9; k++)
 			seq_printf(m, " %d %llu", READ_ONCE(s->rho[k]),
 				   (u64)atomic64_read(&s->packed[k]));
-		seq_putc(m, '\n');
+		seq_printf(m, " %llu %llu %llu %llu", count[J_TAGGED],
+			   count[J_OK] + reject, count[J_OK], reject);
+		for (k = J_RANGE; k < J_NR_EVENTS; k++)
+			seq_printf(m, " %llu", count[k]);
+		seq_printf(m, " %lld %lld %lld %lld %u %lld\n",
+			   atomic64_read(&s->predict_trim),
+			   atomic64_read(&s->predict_hit),
+			   atomic64_read(&s->predict_miss),
+			   atomic64_read(&s->stream_relax),
+			   joint_enabled() && joint_deadline_active(READ_ONCE(s->dense_until)),
+			   atomic64_read(&s->task_stream_admit));
 	}
 	return 0;
+}
+#else
+static inline void joint_charge_failed(struct mem_cgroup *memcg, struct folio *folio)
+{
 }
 #endif
 
@@ -5207,7 +5463,8 @@ int mem_cgroup_swapin_charge_folio(struct folio *folio, struct mm_struct *mm,
 	memcg = swapin_charge_target(mm, entry);
 
 	ret = charge_memcg(folio, memcg, gfp);
-
+	if (ret)
+		joint_charge_failed(memcg, folio);
 	css_put(&memcg->css);
 	return ret;
 }
@@ -6102,3 +6359,4 @@ void mem_cgroup_node_filter_allowed(struct mem_cgroup *memcg, nodemask_t *mask)
 	cpuset_nodes_allowed(memcg->css.cgroup, &allowed);
 	nodes_and(*mask, *mask, allowed);
 }
+#endif /* CONFIG_MEMCG */

@@ -952,6 +952,9 @@ struct kioctx_table;
 struct iommu_mm_data;
 struct mm_struct {
 	struct {
+#ifdef CONFIG_HERMIT
+		atomic64_t hermit_mapping_epoch;
+#endif
 		/*
 		 * Fields which are often written to are placed in a separate
 		 * cache line.

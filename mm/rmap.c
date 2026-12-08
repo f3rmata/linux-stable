@@ -53,6 +53,8 @@
  */
 
 #include <linux/mm.h>
+#include <linux/hash.h>
+#include <linux/workqueue.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/pagemap.h>
@@ -84,6 +86,7 @@
 #include "internal.h"
 #include "joint_ctl.h"
 #include "hermit_residency.h"
+#include <linux/hermit_backend.h>
 
 static struct kmem_cache *anon_vma_cachep;
 static struct kmem_cache *anon_vma_chain_cachep;
@@ -841,31 +844,163 @@ out:
 }
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
-/* The caller holds this PTE table's lock. Claim once, then validate
- * every PFN before contributing to either side of the density estimate.
+/*
+ * At most 32 references and 512 base pages system-wide. Holding a reference
+ * can delay reclaim or split, so skip a busy slot rather than making a queue.
+ * The worker never pins an mm or stores a page-table pointer.
  */
-void joint_harvest(struct folio *folio, struct vm_area_struct *vma,
-		   unsigned long addr, pte_t *ptep)
+struct joint_sample {
+	struct delayed_work work;
+	struct folio *folio;
+	unsigned int nr, demand;
+	u64 epoch, predict_epoch;
+	bool predicted, valid;
+};
+
+#define JOINT_SAMPLE_BITS 5
+static struct joint_sample joint_slots[1 << JOINT_SAMPLE_BITS];
+static DEFINE_SPINLOCK(joint_slots_lock);
+static unsigned int joint_held_pages;
+
+static bool joint_read_mapping(struct folio *folio, struct vm_area_struct *vma,
+			       unsigned long addr, void *arg)
+{
+	struct joint_sample *sample = arg;
+	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr, 0);
+	int young;
+
+	if (!page_vma_mapped_walk(&pvmw))
+		return true;
+	if (pvmw.pte) {
+		young = joint_harvest(folio, vma, pvmw.address, pvmw.pte,
+				      sample->demand);
+		if (young >= 0) {
+			joint_count(folio, J_DELAY_OK);
+			joint_predict_observe(folio, sample->predict_epoch,
+					      sample->predicted, young == 1);
+		}
+	}
+	page_vma_mapped_walk_done(&pvmw);
+	return false;
+}
+
+static void joint_read_later(struct work_struct *work)
+{
+	struct joint_sample *sample = container_of(to_delayed_work(work),
+						   struct joint_sample, work);
+	struct folio *folio = sample->folio;
+	struct rmap_walk_control rwc = {
+		.rmap_one = joint_read_mapping,
+		.arg = sample,
+		.try_lock = true,
+		.anon_lock = folio_lock_anon_vma_read,
+	};
+
+	if (folio_trylock(folio)) {
+		/* All installations hold the folio lock. A second installation
+		 * of the same folio invalidates this observation.
+		 */
+		if (READ_ONCE(sample->valid) && joint_enabled() &&
+		    sample->epoch ==
+		    smp_load_acquire(&joint_enabled_since_ns) &&
+		    folio_test_anon(folio) && !folio_test_ksm(folio) &&
+		    folio_nr_pages(folio) == sample->nr && joint_tagged(folio))
+			rmap_walk(folio, &rwc);
+		folio_unlock(folio);
+	}
+	spin_lock(&joint_slots_lock);
+	joint_held_pages -= sample->nr;
+	sample->folio = NULL;
+	spin_unlock(&joint_slots_lock);
+	folio_put(folio);
+}
+
+void joint_sample_init(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(joint_slots); i++)
+		INIT_DELAYED_WORK(&joint_slots[i].work, joint_read_later);
+}
+
+void joint_sample_install(struct folio *folio, unsigned int demand)
+{
+	unsigned int index = hash_long(folio_pfn(folio), JOINT_SAMPLE_BITS);
+	struct joint_sample *sample = &joint_slots[index];
+	struct mem_cgroup *cg = folio_memcg(folio);
+	unsigned int nr = folio_nr_pages(folio);
+
+	joint_count(folio, J_TAGGED);
+	spin_lock(&joint_slots_lock);
+	if (sample->folio == folio)
+		WRITE_ONCE(sample->valid, false);
+	if (!sample->folio && joint_enabled() && joint_held_pages + nr <= 512) {
+		joint_held_pages += nr;
+		folio_get(folio);
+		sample->folio = folio;
+		sample->nr = nr;
+		sample->demand = demand;
+		sample->epoch = smp_load_acquire(&joint_enabled_since_ns);
+		sample->predict_epoch = joint_predict_epoch();
+		sample->predicted = cg && sample->predict_epoch &&
+			joint_predict_ready(cg, folio_order(folio),
+					    sample->predict_epoch);
+		WRITE_ONCE(sample->valid, true);
+		joint_count(folio, J_QUEUED);
+		schedule_delayed_work(&sample->work, msecs_to_jiffies(32));
+	}
+	spin_unlock(&joint_slots_lock);
+}
+
+/* Claim once under PTL. Missing or ambiguous PTEs supply no density. */
+int joint_harvest(struct folio *folio, struct vm_area_struct *vma,
+		  unsigned long addr, pte_t *ptep, int demand)
 {
 	unsigned int i, young = 0, nr = folio_nr_pages(folio);
 	unsigned long start = ALIGN_DOWN(addr, nr * PAGE_SIZE);
 	unsigned long pfn = folio_pfn(folio);
+	enum joint_event why;
 
-	if (!test_and_clear_bit(PG_joint_sample, &folio_page(folio, 1)->flags.f))
-		return;
+	if (!test_and_clear_bit(PG_joint_sample,
+				&folio_page(folio, 1)->flags.f)) {
+		why = J_NOTAG;
+		goto reject;
+	}
 	if (nr > 512 || start < vma->vm_start ||
-	    start + nr * PAGE_SIZE > pmd_addr_end(start, vma->vm_end) ||
-	    folio_mapcount(folio) != nr)
-		return;
+	    start + nr * PAGE_SIZE > pmd_addr_end(start, vma->vm_end)) {
+		why = J_RANGE;
+		goto reject;
+	}
+	if (folio_mapcount(folio) != nr) {
+		why = J_MAPCOUNT;
+		goto reject;
+	}
 	ptep -= (addr - start) >> PAGE_SHIFT;
 	for (i = 0; i < nr; i++) {
 		pte_t pte = ptep_get(ptep + i);
 
-		if (!pte_present(pte) || pte_special(pte) || pte_pfn(pte) != pfn + i)
-			return;
+		if (!pte_present(pte) || pte_special(pte) ||
+		    pte_pfn(pte) != pfn + i) {
+			why = J_PFN;
+			goto reject;
+		}
+		if (pte_protnone(pte) ||
+		    (!pte_young(pte) && (pte_dirty(pte) || i == demand))) {
+			why = J_UNCERTAIN;
+			goto reject;
+		}
 		young += !!pte_young(pte);
 	}
+	if (!young) {
+		why = J_UNCERTAIN;
+		goto reject;
+	}
 	joint_record(folio, nr, young);
+	joint_count(folio, J_OK);
+	return young;
+reject:
+	joint_count(folio, why);
+	return -1;
 }
 #endif
 
@@ -2302,6 +2437,10 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 					swp_pte = pte_swp_mkuffd_wp(swp_pte);
 			}
 			set_pte_at(mm, address, pvmw.pte, swp_pte);
+#ifdef CONFIG_HERMIT
+			if (folio_order(folio) == 0)
+				hermit_va_note_unmap(entry, mm, address);
+#endif
 		} else {
 			/*
 			 * This is a locked file-backed folio,

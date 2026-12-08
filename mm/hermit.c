@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/debugfs.h>
+#include "hermit_mthp.h"
 #include <linux/hermit.h>
 #include <linux/hermit_backend.h>
 #include <linux/hermit_stats.h>
@@ -46,6 +47,7 @@ static int __init hermit_init(void)
 	hmt_ctl_vars[HMT_RECLAIM_HEADROOM_PAGES] =
 		HMT_DEFAULT_RECLAIM_HEADROOM_PAGES;
 #endif
+	hermit_mthp_init(root);
 	hermit_backend_debugfs_init(root);
 	hermit_stats_debugfs_init(root);
 	return 0;

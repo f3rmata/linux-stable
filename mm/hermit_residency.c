@@ -67,6 +67,56 @@ DEFINE_SHOW_STORE_ATTRIBUTE(residency);
 /* Serialize debugfs writers so repeated nonzero writes preserve the epoch. */
 static DEFINE_MUTEX(joint_enable_lock);
 u64 joint_enabled_since_ns __read_mostly;
+u32 joint_stream_relax_mode __read_mostly = 2;
+u32 joint_task_stream_runs __read_mostly = 3;
+u32 joint_anon_cap_enable __read_mostly;
+
+static int anon_cap_get(void *unused, u64 *value)
+{
+	*value = READ_ONCE(joint_anon_cap_enable);
+	return 0;
+}
+
+static int anon_cap_set(void *unused, u64 value)
+{
+	if (value > 1)
+		return -EINVAL;
+	WRITE_ONCE(joint_anon_cap_enable, value);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(anon_cap_fops, anon_cap_get, anon_cap_set, "%llu\n");
+
+static int stream_relax_mode_get(void *unused, u64 *value)
+{
+	*value = READ_ONCE(joint_stream_relax_mode);
+	return 0;
+}
+
+static int stream_relax_mode_set(void *unused, u64 value)
+{
+	if (value > 2)
+		return -EINVAL;
+	WRITE_ONCE(joint_stream_relax_mode, value);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(stream_relax_mode_fops, stream_relax_mode_get,
+			 stream_relax_mode_set, "%llu\n");
+
+static int task_stream_runs_get(void *unused, u64 *value)
+{
+	*value = READ_ONCE(joint_task_stream_runs);
+	return 0;
+}
+
+static int task_stream_runs_set(void *unused, u64 value)
+{
+	if (value > 15)
+		return -EINVAL;
+	WRITE_ONCE(joint_task_stream_runs, value);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(task_stream_runs_fops, task_stream_runs_get,
+			 task_stream_runs_set, "%llu\n");
 
 static int joint_enable_get(void *unused, u64 *value)
 {
@@ -86,6 +136,27 @@ static int joint_enable_set(void *unused, u64 value)
 	return 0;
 }
 DEFINE_DEBUGFS_ATTRIBUTE(joint_enable_fops, joint_enable_get, joint_enable_set, "%llu\n");
+/* A new enable starts a fresh training interval for all memcgs. */
+u64 joint_predict_since_ns __read_mostly;
+
+static int predict_get(void *unused, u64 *value)
+{
+	*value = !!READ_ONCE(joint_predict_since_ns);
+	return 0;
+}
+
+static int predict_set(void *unused, u64 value)
+{
+	if (value > 1)
+		return -EINVAL;
+	mutex_lock(&joint_enable_lock);
+	if (!!value != !!READ_ONCE(joint_predict_since_ns))
+		smp_store_release(&joint_predict_since_ns,
+				  value ? ktime_get_ns() : 0);
+	mutex_unlock(&joint_enable_lock);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(predict_fops, predict_get, predict_set, "%llu\n");
 DEFINE_SHOW_ATTRIBUTE(joint_stats);
 #endif
 
@@ -94,7 +165,15 @@ void hermit_residency_init(struct dentry *root)
 	umode_t rw = S_IRUSR | S_IWUSR;
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	joint_sample_init();
+	debugfs_create_file("joint_anon_cap_enable", rw, root, NULL, &anon_cap_fops);
+	debugfs_create_file("joint_subpage_predict", rw, root, NULL,
+			    &predict_fops);
 	debugfs_create_file("joint_ctl_enable", rw, root, NULL, &joint_enable_fops);
+	debugfs_create_file("joint_stream_relax_mode", rw, root, NULL,
+			    &stream_relax_mode_fops);
+	debugfs_create_file("joint_task_stream_runs", rw, root, NULL,
+			    &task_stream_runs_fops);
 	debugfs_create_file("joint_ctl_stats", 0400, root, NULL, &joint_stats_fops);
 #endif
 	debugfs_create_ulong("reserve_gate_pages", rw, root, &reserve_gate_pages);

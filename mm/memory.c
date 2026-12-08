@@ -40,6 +40,8 @@
  */
 
 #include <linux/hermit_adc.h>
+#include <linux/khugepaged.h>
+#include "hermit_mthp.h"
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
 #include <linux/mm_inline.h>
@@ -2107,6 +2109,7 @@ static void unmap_single_vma(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		} else
 			unmap_page_range(tlb, vma, start, end, details);
 	}
+	hermit_mthp_invalidate(vma->vm_mm);
 }
 
 /**
@@ -4488,6 +4491,7 @@ static inline bool joint_install(struct folio *folio, struct mm_struct *mm,
 		return false;
 	if (test_and_set_bit(PG_joint_sample, &folio_page(folio, 1)->flags.f))
 		return false;
+	joint_sample_install(folio, idx);
 	if (idx)
 		set_ptes(mm, addr, ptep, pte_mkold(pte), idx);
 	set_ptes(mm, addr + idx * PAGE_SIZE, ptep + idx,
@@ -4500,6 +4504,29 @@ static inline bool joint_install(struct folio *folio, struct mm_struct *mm,
 	return false;
 #endif
 }
+
+#ifdef CONFIG_HERMIT
+/* Only a real later access sets the neighbouring PTEs young. */
+static bool hermit_install_neighbours(struct vm_area_struct *vma, unsigned long addr,
+				      pte_t *pt, pte_t pte, unsigned int demand,
+				      unsigned int nr)
+{
+	if (!hermit_mthp_tracking() || !hermit_mthp_feedback_enabled() || nr <= 1)
+		return false;
+	for (unsigned int i = 0; i < nr; i++) {
+		pte_t entry = pte_advance_pfn(pte, i);
+		unsigned long va = addr + i * PAGE_SIZE;
+
+		if (i != demand) {
+			entry = pte_mkold(entry);
+			hermit_mthp_prefetched(vma->vm_mm, va, pte_pfn(entry));
+		}
+		set_pte_at(vma->vm_mm, va, pt + i, entry);
+	}
+	return true;
+}
+
+#endif
 
 static struct folio *__alloc_swap_folio(struct vm_fault *vmf)
 {
@@ -5361,7 +5388,9 @@ check_folio:
 				    page_idx, nr_pages, write_fault) &&
 		    !(unlikely(hermit_legacy_probe_enabled()) && nr_pages > 1 &&
 		      hermit_probe_install(folio, vma->vm_mm, address, ptep, pte,
-					   page_idx, nr_pages, write_fault))))
+					   page_idx, nr_pages, write_fault)) &&
+		     !(need_clear_cache && hermit_install_neighbours(vma, address, ptep, pte,
+								    page_idx, nr_pages))))
 #endif
 			set_ptes(vma->vm_mm, address, ptep, pte, nr_pages);
 	}
@@ -5497,6 +5526,7 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
 					  BIT(PMD_ORDER) - 1);
 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
+	orders = joint_anon_orders(vma, orders);
 
 	if (!orders)
 		goto fallback;
@@ -5611,6 +5641,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
+	if (hermit_mthp_orders() && !mm_flags_test(MMF_VM_HUGEPAGE, vma->vm_mm))
+		khugepaged_enter_vma(vma, vma->vm_flags);
 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
 	folio = alloc_anon_folio(vmf);
 	if (IS_ERR(folio))
@@ -6493,8 +6525,12 @@ out_map:
 static inline vm_fault_t create_huge_pmd(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
-	if (vma_is_anonymous(vma))
+
+	if (vma_is_anonymous(vma)) {
+		if (!(joint_anon_orders(vma, BIT(PMD_ORDER)) & BIT(PMD_ORDER)))
+			return VM_FAULT_FALLBACK;
 		return do_huge_pmd_anonymous_page(vmf);
+	}
 	if (vma->vm_ops->huge_fault)
 		return vma->vm_ops->huge_fault(vmf, PMD_ORDER);
 	return VM_FAULT_FALLBACK;

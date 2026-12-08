@@ -13,6 +13,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/hermit_adc.h>
+#include "hermit_mthp.h"
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
 #include <linux/module.h>
@@ -1123,7 +1124,7 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 static unsigned int
 shrink_folio_list(struct list_head *folio_list, struct pglist_data *pgdat,
 		  struct scan_control *sc, struct reclaim_stat *stat,
-		  bool ignore_references, struct mem_cgroup *memcg)
+		  bool ignore_references, struct mem_cgroup *memcg, bool mglru)
 {
 	HERMIT_ADC_SCOPE(ADC_PAGE_RECLAIM);
 	struct folio_batch free_folios;
@@ -1292,6 +1293,23 @@ retry:
 				/* then go back and try same folio again */
 				list_add_tail(&folio->lru, folio_list);
 				continue;
+			}
+		}
+
+		/* Inspect subpages before folio_referenced() can rescue the whole folio. */
+		if (mglru && !do_demote_pass && hermit_mthp_tracking() && (sc->gfp_mask & __GFP_IO) &&
+		    sc->may_swap && folio_test_large(folio)) {
+			unsigned int requeued_cold;
+			int result;
+
+			result = hermit_mthp_split(folio, folio_list, &ret_folios,
+						   &requeued_cold);
+
+			if (result) {
+				sc->nr_scanned -= requeued_cold;
+				nr_pages = folio_nr_pages(folio);
+				if (result == 2)
+					goto activate_locked;
 			}
 		}
 
@@ -1732,7 +1750,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	 */
 	noreclaim_flag = memalloc_noreclaim_save();
 	nr_reclaimed = shrink_folio_list(&clean_folios, zone->zone_pgdat, &sc,
-					 &stat, true, NULL);
+					 &stat, true, NULL, false);
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	list_splice(&clean_folios, folio_list);
@@ -2108,7 +2126,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		return 0;
 
 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
-					 lruvec_memcg(lruvec));
+					 lruvec_memcg(lruvec), false);
 
 	spin_lock_irq(&lruvec->lru_lock);
 	move_folios_to_lru(lruvec, &folio_list);
@@ -2290,7 +2308,7 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 	};
 
 	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &stat, true,
-					 NULL);
+					 NULL, false);
 	while (!list_empty(folio_list)) {
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
@@ -3600,17 +3618,38 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct folio *folio,
 	}
 }
 
+static bool observe_pte_age(struct vm_area_struct *vma, struct folio *folio,
+			    unsigned long addr, unsigned long start,
+			    unsigned long end, unsigned int young)
+{
+	unsigned long size;
+	bool full_covered;
+
+	if (!hermit_mthp_tracking() || !folio || !folio_test_anon(folio) ||
+	    folio_order(folio) < 4)
+		return false;
+	size = folio_size(folio);
+	addr = ALIGN_DOWN(addr, size);
+	full_covered = addr >= start && addr + size <= end && addr + size <= vma->vm_end &&
+		       !folio_entire_mapcount(folio) &&
+		       folio_mapcount(folio) == folio_nr_pages(folio);
+	return hermit_mthp_observe_pte_age(vma->vm_mm, folio, addr, full_covered, young);
+}
+
 static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 			   struct mm_walk *args)
 {
 	int i;
 	bool dirty;
+	bool wake = false;
 	pte_t *pte;
 	spinlock_t *ptl;
 	unsigned long addr;
 	int total = 0;
 	int young = 0;
 	struct folio *last = NULL;
+	unsigned int last_young = 0;
+	unsigned long last_va = 0;
 	struct lru_gen_mm_walk *walk = args->private;
 	struct mem_cgroup *memcg = lruvec_memcg(walk->lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
@@ -3656,11 +3695,17 @@ restart:
 			joint_before_clear(folio, args->vma, addr, pte + i);
 		if (!ptep_clear_young_notify(args->vma, addr, pte + i))
 			continue;
+		if (hermit_mthp_tracking() && folio_test_anon(folio) &&
+		    !joint_folio_dense_stream(folio))
+			hermit_mthp_young(args->vma->vm_mm, addr, pfn);
 
 		if (last != folio) {
+			wake |= observe_pte_age(args->vma, last, last_va, start, end, last_young);
 			walk_update_folio(walk, last, gen, dirty);
 
 			last = folio;
+			last_va = addr;
+			last_young = 0;
 			dirty = false;
 		}
 
@@ -3668,9 +3713,11 @@ restart:
 			dirty = true;
 
 		young++;
+		last_young++;
 		walk->mm_stats[MM_LEAF_YOUNG]++;
 	}
 
+	wake |= observe_pte_age(args->vma, last, last_va, start, end, last_young);
 	walk_update_folio(walk, last, gen, dirty);
 	last = NULL;
 
@@ -3680,6 +3727,8 @@ restart:
 
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(pte, ptl);
+	if (wake)
+		hermit_mthp_wake_khugepaged();
 
 	return suitable_to_scan(total, young);
 }
@@ -3691,6 +3740,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr,
 {
 	int i;
 	bool dirty;
+	bool wake = false;
 	pmd_t *pmd;
 	spinlock_t *ptl;
 	struct folio *last = NULL;
@@ -3751,6 +3801,10 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr,
 		if (!pmdp_clear_young_notify(vma, addr, pmd + i))
 			goto next;
 
+		if (hermit_mthp_tracking() && folio_test_anon(folio) &&
+		    folio_order(folio) == HPAGE_PMD_ORDER)
+			wake |= hermit_mthp_observe_pmd_age(args->mm, folio, addr & HPAGE_PMD_MASK);
+
 		if (last != folio) {
 			walk_update_folio(walk, last, gen, dirty);
 
@@ -3772,6 +3826,8 @@ next:
 
 	arch_leave_lazy_mmu_mode();
 	spin_unlock(ptl);
+	if (wake)
+		hermit_mthp_wake_khugepaged();
 done:
 	*first = -1;
 }
@@ -4418,6 +4474,9 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 			joint_before_clear(folio, vma, addr, pte + i);
 		if (!ptep_clear_young_notify(vma, addr, pte + i))
 			continue;
+		if (hermit_mthp_tracking() && folio_test_anon(folio) &&
+		    !joint_folio_dense_stream(folio))
+			hermit_mthp_young(vma->vm_mm, addr, pfn);
 
 		if (last != folio) {
 			walk_update_folio(walk, last, gen, dirty);
@@ -4878,7 +4937,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	if (list_empty(&list))
 		return scanned;
 retry:
-	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false, memcg);
+	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false, memcg, true);
 	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
 	sc->nr_reclaimed += reclaimed;
 	trace_mm_vmscan_lru_shrink_inactive(

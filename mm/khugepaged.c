@@ -2,6 +2,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/mm.h>
+#include "hermit_mthp.h"
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/mmu_notifier.h>
@@ -31,6 +32,7 @@
 #include "hermit_residency.h"
 #include "joint_ctl.h"
 
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
 enum scan_result {
 	SCAN_FAIL,
 	SCAN_SUCCEED,
@@ -404,7 +406,7 @@ static inline int hpage_collapse_test_exit(struct mm_struct *mm)
 	return atomic_read(&mm->mm_users) == 0;
 }
 
-static inline int hpage_collapse_test_exit_or_disable(struct mm_struct *mm)
+bool hpage_collapse_test_exit_or_disable(struct mm_struct *mm)
 {
 	return hpage_collapse_test_exit(mm) ||
 		mm_flags_test(MMF_DISABLE_THP_COMPLETELY, mm);
@@ -432,6 +434,12 @@ static bool hugepage_pmd_enabled(void)
 	if (IS_ENABLED(CONFIG_SHMEM) && shmem_hpage_pmd_enabled())
 		return true;
 	return false;
+}
+
+static bool scanner_enabled(void)
+{
+	return hugepage_pmd_enabled() || hermit_mthp_orders() ||
+	       hermit_mthp_age_split_enabled();
 }
 
 void __khugepaged_enter(struct mm_struct *mm)
@@ -467,8 +475,9 @@ void khugepaged_enter_vma(struct vm_area_struct *vma,
 			  vm_flags_t vm_flags)
 {
 	if (!mm_flags_test(MMF_VM_HUGEPAGE, vma->vm_mm) &&
-	    hugepage_pmd_enabled()) {
-		if (thp_vma_allowable_order(vma, vm_flags, TVA_KHUGEPAGED, PMD_ORDER))
+	    scanner_enabled()) {
+		if (thp_vma_allowable_orders(vma, vm_flags, TVA_KHUGEPAGED,
+			BIT(PMD_ORDER) | (vma_is_anonymous(vma) ? hermit_mthp_orders() : 0)))
 			__khugepaged_enter(vma->vm_mm);
 	}
 }
@@ -1313,6 +1322,10 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 	result = find_pmd_or_thp_or_none(mm, start_addr, &pmd);
 	if (result != SCAN_SUCCEED)
 		goto out;
+	if (cc->is_khugepaged && !hermit_mthp_allow_pmd_collapse(mm, start_addr)) {
+		result = SCAN_FAIL;
+		goto out;
+	}
 
 	memset(cc->node_load, 0, sizeof(cc->node_load));
 	nodes_clear(cc->alloc_nmask);
@@ -1327,6 +1340,11 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 		pte_t pteval = ptep_get(_pte);
 		if (is_swap_pte(pteval)) {
 			++unmapped;
+			if (cc->is_khugepaged && hermit_mthp_pmd_collapse_strict()) {
+				hermit_mthp_note_pmd_collapse_blocked();
+				result = SCAN_EXCEED_SWAP_PTE;
+				goto out_unmap;
+			}
 			if (!cc->is_khugepaged ||
 			    unmapped <= (cc->targeted ? cc->max_swap : khugepaged_max_ptes_swap)) {
 				/*
@@ -1443,9 +1461,12 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 		     mmu_notifier_test_young(vma->vm_mm, addr)))
 			referenced++;
 	}
-	if (cc->is_khugepaged &&
-		   (!referenced ||
-		    (unmapped && referenced < HPAGE_PMD_NR / 2))) {
+	if (cc->is_khugepaged && hermit_mthp_pmd_collapse_strict() &&
+	    referenced * 100 < HPAGE_PMD_NR * hermit_mthp_density_pct()) {
+		hermit_mthp_note_pmd_collapse_blocked();
+		result = SCAN_LACK_REFERENCED_PAGE;
+	} else if (cc->is_khugepaged &&
+		   (!referenced || (unmapped && referenced < HPAGE_PMD_NR / 2))) {
 		result = SCAN_LACK_REFERENCED_PAGE;
 	} else {
 		result = SCAN_SUCCEED;
@@ -1465,6 +1486,11 @@ out:
 }
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_X86_64) && defined(CONFIG_THP_SWAP) && defined(CONFIG_MEMCG)
+void hermit_mthp_wake_khugepaged(void)
+{
+	wake_up_interruptible(&khugepaged_wait);
+}
+
 #define TARGET_QUEUE_SIZE 256
 struct target_candidate {
 	struct mm_struct *mm;
@@ -1732,9 +1758,11 @@ static void collect_mm_slot(struct mm_slot *slot)
 		 * mm_flags_clear(MMF_VM_HUGEPAGE, mm);
 		 */
 
-		/* khugepaged_mm_lock actually not necessary for the below */
+		/* The slot is detached. Drop the last mm reference unlocked. */
+		spin_unlock(&khugepaged_mm_lock);
 		mm_slot_free(mm_slot_cache, slot);
 		mmdrop(mm);
+		spin_lock(&khugepaged_mm_lock);
 	}
 }
 
@@ -2733,35 +2761,42 @@ static unsigned int khugepaged_scan_mm_slot(unsigned int pages, int *result,
 
 	vma_iter_init(&vmi, mm, khugepaged_scan.address);
 	for_each_vma(vmi, vma) {
-		unsigned long hstart, hend;
+		unsigned long hstart, hend, orders, step;
 
 		cond_resched();
 		if (unlikely(hpage_collapse_test_exit_or_disable(mm))) {
 			progress++;
 			break;
 		}
-		if (!thp_vma_allowable_order(vma, vma->vm_flags, TVA_KHUGEPAGED, PMD_ORDER)) {
+		orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_KHUGEPAGED,
+				BIT(PMD_ORDER) | (vma_is_anonymous(vma) ? hermit_mthp_orders() : 0));
+		if (!orders) {
 skip:
 			progress++;
 			continue;
 		}
-		hstart = round_up(vma->vm_start, HPAGE_PMD_SIZE);
-		hend = round_down(vma->vm_end, HPAGE_PMD_SIZE);
+		step = PAGE_SIZE << __ffs(orders);
+		hstart = ALIGN(vma->vm_start, step);
+		hend = ALIGN_DOWN(vma->vm_end, step);
+		khugepaged_scan.address = ALIGN(khugepaged_scan.address, step);
 		if (khugepaged_scan.address > hend)
 			goto skip;
 		if (khugepaged_scan.address < hstart)
 			khugepaged_scan.address = hstart;
-		VM_BUG_ON(khugepaged_scan.address & ~HPAGE_PMD_MASK);
 
 		while (khugepaged_scan.address < hend) {
 			bool mmap_locked = true;
+			unsigned long addr = khugepaged_scan.address;
+			unsigned long advance = step;
+			bool full = (orders & BIT(PMD_ORDER)) &&
+				    IS_ALIGNED(addr, HPAGE_PMD_SIZE) && hend - addr >= HPAGE_PMD_SIZE;
 
 			cond_resched();
 			if (unlikely(hpage_collapse_test_exit_or_disable(mm)))
 				goto breakouterloop;
 
 			VM_BUG_ON(khugepaged_scan.address < hstart ||
-				  khugepaged_scan.address + HPAGE_PMD_SIZE >
+				  khugepaged_scan.address + step >
 				  hend);
 			if (!vma_is_anonymous(vma)) {
 				struct file *file = get_file(vma->vm_file);
@@ -2783,17 +2818,33 @@ skip:
 						*result = SCAN_SUCCEED;
 					mmap_read_unlock(mm);
 				}
+			} else if (full) {
+				*result = hpage_collapse_scan_pmd(mm, vma, addr, &mmap_locked, cc);
 			} else {
-				*result = hpage_collapse_scan_pmd(mm, vma,
-					khugepaged_scan.address, &mmap_locked, cc);
+				*result = SCAN_FAIL;
 			}
 
 			if (*result == SCAN_SUCCEED)
 				++khugepaged_pages_collapsed;
+			if (full && (!mmap_locked || *result == SCAN_SUCCEED)) {
+				advance = HPAGE_PMD_SIZE;
+			} else if (mmap_locked && (orders & ~BIT(PMD_ORDER))) {
+				unsigned long candidates = orders & ~BIT(PMD_ORDER);
 
-			/* move to next address */
-			khugepaged_scan.address += HPAGE_PMD_SIZE;
-			progress += HPAGE_PMD_NR;
+				while (candidates) {
+					unsigned int order = __fls(candidates);
+					unsigned long size = PAGE_SIZE << order;
+
+					if (IS_ALIGNED(addr, size) && hend - addr >= size &&
+					    hermit_mthp_scan(vma, addr, order)) {
+						advance = size;
+						break;
+					}
+					candidates &= ~BIT(order);
+				}
+			}
+			khugepaged_scan.address += advance;
+			progress += advance >> PAGE_SHIFT;
 			if (!mmap_locked)
 				/*
 				 * We released mmap_lock so break loop.  Note
@@ -2839,25 +2890,29 @@ breakouterloop_mmap_lock:
 
 static int khugepaged_has_work(void)
 {
-	return !list_empty(&khugepaged_scan.mm_head) && hugepage_pmd_enabled();
+	return !list_empty(&khugepaged_scan.mm_head) && scanner_enabled();
 }
 
 static int khugepaged_wait_event(void)
 {
 	return !list_empty(&khugepaged_scan.mm_head) ||
+		hermit_mthp_age_split_pending() ||
 		kthread_should_stop();
 }
 
 static void khugepaged_do_scan(struct collapse_control *cc)
 {
-	unsigned int progress = 0, pass_through_head = 0;
+	unsigned int progress, pass_through_head = 0;
 	unsigned int pages = READ_ONCE(khugepaged_pages_to_scan);
+	unsigned int budget = hermit_mthp_recheck_budget(pages);
 	bool wait = true;
 	int result = SCAN_SUCCEED;
 
 	lru_add_drain_all();
 
-	while (true) {
+	progress = hermit_mthp_process_recheck(budget);
+	progress += hermit_mthp_process_age_split(min(budget, pages - progress));
+	while (progress < pages) {
 		cond_resched();
 
 		if (unlikely(kthread_should_stop()))
@@ -2898,7 +2953,8 @@ static bool khugepaged_should_wakeup(void)
 
 static void khugepaged_wait_work(void)
 {
-	if (khugepaged_has_work()) {
+	if (khugepaged_has_work() || hermit_mthp_recheck_pending() ||
+	    hermit_mthp_age_split_pending()) {
 		const unsigned long scan_sleep_jiffies =
 			msecs_to_jiffies(khugepaged_scan_sleep_millisecs);
 
@@ -2912,7 +2968,7 @@ static void khugepaged_wait_work(void)
 		return;
 	}
 
-	if (hugepage_pmd_enabled())
+	if (scanner_enabled())
 		wait_event_freezable(khugepaged_wait, khugepaged_wait_event());
 }
 
@@ -2928,6 +2984,8 @@ static int khugepaged(void *none)
 		khugepaged_wait_work();
 	}
 
+	hermit_mthp_drain_recheck();
+	hermit_mthp_drain_age_split();
 	spin_lock(&khugepaged_mm_lock);
 	slot = khugepaged_scan.mm_slot;
 	khugepaged_scan.mm_slot = NULL;
@@ -2993,7 +3051,7 @@ int start_stop_khugepaged(void)
 	int err = 0;
 
 	mutex_lock(&khugepaged_mutex);
-	if (hugepage_pmd_enabled()) {
+	if (scanner_enabled()) {
 		if (!khugepaged_thread)
 			khugepaged_thread = kthread_run(khugepaged, NULL,
 							"khugepaged");
@@ -3165,3 +3223,4 @@ out_nolock:
 	return thps == ((hend - hstart) >> HPAGE_PMD_SHIFT) ? 0
 			: madvise_collapse_errno(last_fail);
 }
+#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
