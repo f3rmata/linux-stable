@@ -4944,8 +4944,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 
 		int merged = 0;
 
-		if (stream_enabled() && (hermit_direct || synchronous_direct) &&
-		    !stream_route(vmf, &stream, hermit_direct)) {
+		if (stream_enabled() && !stream_route(vmf, &stream, hermit_direct)) {
 			hermit_direct = false;
 			synchronous_direct = false;
 		}
