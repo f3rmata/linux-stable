@@ -1673,6 +1673,16 @@ struct task_struct {
 	/* CPU-specific state of this task: */
 	struct thread_struct		thread;
 
+#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	struct {
+		u64 mm_id;
+		unsigned long last_addr;
+		unsigned long last_reg;
+		u8 run;
+		u8 last_order;
+	} hermit_stream;
+#endif
+
 	/*
 	 * New fields for task_struct should be added above here, so that
 	 * they are included in the randomized portion of task_struct.

@@ -2,11 +2,13 @@
 #include <linux/debugfs.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/percpu.h>
 #include <linux/random.h>
 #include <linux/seq_file.h>
 #include "hermit_residency.h"
 #include "joint_ctl.h"
 
+#ifdef CONFIG_HERMIT
 unsigned long reserve_gate_pages;
 u32 residency_probe_mode;
 u32 probe_shift;
@@ -63,13 +65,76 @@ static ssize_t residency_write(struct file *file, const char __user *buf,
 }
 DEFINE_SHOW_STORE_ATTRIBUTE(residency);
 
-#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+#if defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 /* Serialize debugfs writers so repeated nonzero writes preserve the epoch. */
 static DEFINE_MUTEX(joint_enable_lock);
 u64 joint_enabled_since_ns __read_mostly;
 u32 joint_stream_relax_mode __read_mostly = 2;
 u32 joint_task_stream_runs __read_mostly = 3;
 u32 joint_anon_cap_enable __read_mostly;
+u32 joint_cold_ro_swapcache __read_mostly;
+
+static DEFINE_PER_CPU(u64 [COLD_RO_NR_STATS], cold_ro_counts);
+static const char * const cold_ro_names[] = {
+	[COLD_RO_TO_CACHE] = "ro_to_cache",
+	[COLD_WR_DIRECT_O0] = "wr_direct_o0",
+	[COLD_STREAM_DIRECT] = "stream_direct",
+	[COLD_CACHE_HITS] = "cache_hits",
+	[COLD_CLEAN_RECLAIM_PAGES] = "clean_reclaim_pages",
+	[COLD_OUT_OF_SCOPE] = "out_of_scope",
+};
+
+static_assert(ARRAY_SIZE(cold_ro_names) == COLD_RO_NR_STATS);
+
+void joint_cold_ro_count(enum cold_ro_stat stat, unsigned long n)
+{
+	this_cpu_add(cold_ro_counts[stat], n);
+}
+
+static int cold_ro_mode_get(void *unused, u64 *value)
+{
+	*value = joint_cold_ro_mode();
+	return 0;
+}
+
+static int cold_ro_mode_set(void *unused, u64 value)
+{
+	if (value > 2)
+		return -EINVAL;
+	WRITE_ONCE(joint_cold_ro_swapcache, value);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(cold_ro_mode_fops, cold_ro_mode_get, cold_ro_mode_set,
+			 "%llu\n");
+
+static int cold_ro_stats_show(struct seq_file *s, void *unused)
+{
+	int cpu, i;
+
+	for (i = 0; i < COLD_RO_NR_STATS; i++) {
+		u64 total = 0;
+
+		for_each_possible_cpu(cpu)
+			total += READ_ONCE(per_cpu(cold_ro_counts, cpu)[i]);
+		seq_printf(s, "%s %llu\n", cold_ro_names[i], total);
+	}
+	return 0;
+}
+
+static ssize_t cold_ro_stats_write(struct file *file, const char __user *buf,
+				   size_t len, loff_t *ppos)
+{
+	unsigned int value;
+	int cpu, i;
+
+	if (kstrtouint_from_user(buf, len, 0, &value) || value)
+		return -EINVAL;
+	for_each_possible_cpu(cpu)
+		for (i = 0; i < COLD_RO_NR_STATS; i++)
+			WRITE_ONCE(per_cpu(cold_ro_counts, cpu)[i], 0);
+	return len;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(cold_ro_stats);
 
 static int anon_cap_get(void *unused, u64 *value)
 {
@@ -164,8 +229,12 @@ void hermit_residency_init(struct dentry *root)
 {
 	umode_t rw = S_IRUSR | S_IWUSR;
 
-#if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+#if defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 	joint_sample_init();
+	debugfs_create_file("joint_cold_ro_swapcache", rw, root, NULL,
+			    &cold_ro_mode_fops);
+	debugfs_create_file("joint_cold_ro_stats", rw, root, NULL,
+			    &cold_ro_stats_fops);
 	debugfs_create_file("joint_anon_cap_enable", rw, root, NULL, &anon_cap_fops);
 	debugfs_create_file("joint_subpage_predict", rw, root, NULL,
 			    &predict_fops);
@@ -263,3 +332,4 @@ void hermit_probe_harvest(struct folio *folio, struct vm_area_struct *vma,
 lost:
 	hermit_residency_count(k, LOST_MAPPING);
 }
+#endif /* CONFIG_HERMIT */

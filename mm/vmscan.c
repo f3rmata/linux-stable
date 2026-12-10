@@ -1146,6 +1146,7 @@ retry:
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
+		bool was_swapcache, did_pageout = false;
 		unsigned int nr_pages;
 		int transfer_order = -1;
 
@@ -1156,6 +1157,7 @@ retry:
 
 		if (!folio_trylock(folio))
 			goto keep;
+		was_swapcache = folio_test_swapcache(folio);
 
 		if (folio_contain_hwpoisoned_page(folio)) {
 			/*
@@ -1518,6 +1520,7 @@ retry:
 			 */
 			hermit_adc_call(ADC_TLB_FLUSH_DIRTY,
 					try_to_unmap_flush_dirty());
+			did_pageout = true;
 			switch (pageout(folio, mapping, &plug, folio_list,
 					transfer_order)) {
 			case PAGE_KEEP:
@@ -1619,8 +1622,12 @@ retry:
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
+							 sc->target_mem_cgroup)) {
 			goto keep_locked;
+		} else if (unlikely(joint_cold_ro_mode()) && was_swapcache &&
+			   !did_pageout && folio_test_anon(folio)) {
+			joint_cold_ro_count(COLD_CLEAN_RECLAIM_PAGES, nr_pages);
+		}
 
 		folio_unlock(folio);
 free_it:

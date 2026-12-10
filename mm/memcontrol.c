@@ -32,7 +32,6 @@
 #include <linux/memcontrol.h>
 #include <linux/cgroup.h>
 #include <linux/cpuset.h>
-#include <linux/hash.h>
 #include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/hugetlb.h>
@@ -5157,49 +5156,45 @@ static void joint_fault(struct joint_state *s, struct vm_fault *vmf, bool tight)
 		atomic64_add((1ULL << 40) + ((u64)tight << 20) + forward, &s->activity);
 }
 
-#define JOINT_TASK_STREAM_BITS 9
-struct joint_task_stream {
-	pid_t tid;
-	u8 run;
-	struct mm_struct *mm;
-	unsigned long last_addr;
-	unsigned long last_reg;
-};
-static struct joint_task_stream joint_task_streams[1 << JOINT_TASK_STREAM_BITS];
-
-/* Slots may collide. The mm pointer is only used as an identity cookie. */
-static bool joint_task_stream_check(struct mm_struct *mm, unsigned long addr)
+void joint_task_stream_reset(void)
 {
+	current->hermit_stream.mm_id = 0;
+	current->hermit_stream.run = 0;
+	current->hermit_stream.last_order = 0;
+}
+
+void joint_task_stream_record_order(unsigned int order)
+{
+	current->hermit_stream.last_order = min_t(unsigned int, order, PMD_ORDER);
+}
+
+bool joint_task_stream_check(struct mm_struct *mm, unsigned long addr)
+{
+	typeof(current->hermit_stream) *stream = &current->hermit_stream;
 	u32 need = READ_ONCE(joint_task_stream_runs);
-	pid_t tid = current->pid;
 	unsigned long reg = addr >> (PAGE_SHIFT + 4);
-	struct joint_task_stream *e;
-	unsigned long last_reg;
+	unsigned long max_reg_step;
 	u8 run = 0;
 
 	if (!need)
 		return false;
-	e = &joint_task_streams[hash_32((u32)tid, JOINT_TASK_STREAM_BITS)];
-	if (READ_ONCE(e->tid) != tid || READ_ONCE(e->mm) != mm) {
-		WRITE_ONCE(e->tid, tid);
-		WRITE_ONCE(e->mm, mm);
-	} else {
-		unsigned long last_addr = READ_ONCE(e->last_addr);
-
-		last_reg = READ_ONCE(e->last_reg);
-		if (reg == last_reg && addr >= last_addr) {
-			WRITE_ONCE(e->last_addr, addr);
-			return READ_ONCE(e->run) >= need;
+	/* A large folio can cover several regions before the next fault. */
+	max_reg_step = stream->last_order > 4 ? BIT(stream->last_order - 4) : 1UL;
+	if (stream->mm_id == mm->context.ctx_id) {
+		if (reg == stream->last_reg && addr >= stream->last_addr) {
+			stream->last_addr = addr;
+			return stream->run >= need;
 		}
-		if (addr > last_addr && addr - last_addr <= PMD_SIZE && reg > last_reg) {
-			run = READ_ONCE(e->run);
-			if (run < 15)
-				run++;
-		}
+		if (addr > stream->last_addr && reg > stream->last_reg &&
+		    reg - stream->last_reg <= max_reg_step)
+			run = min(stream->run + 1, 15);
 	}
-	WRITE_ONCE(e->last_addr, addr);
-	WRITE_ONCE(e->last_reg, reg);
-	WRITE_ONCE(e->run, run);
+	stream->mm_id = mm->context.ctx_id;
+	stream->last_addr = addr;
+	stream->last_reg = reg;
+	stream->run = run;
+	if (!run)
+		stream->last_order = 0;
 	return run >= need;
 }
 
@@ -5306,6 +5301,36 @@ static bool joint_memory_margin(struct mem_cgroup *memcg, unsigned long *margin)
 		*margin = min(*margin, max > used ? max - used : 0UL);
 	}
 	return bounded;
+}
+
+unsigned int joint_memcg_cap(struct mm_struct *mm, swp_entry_t entry)
+{
+	struct mem_cgroup *memcg;
+	unsigned int cap;
+
+	if (mem_cgroup_disabled())
+		return 0;
+	memcg = swapin_charge_target(mm, entry);
+	cap = READ_ONCE(memcg->hermit_order_cap);
+	css_put(&memcg->css);
+	return cap;
+}
+
+void joint_observe_fault(struct vm_fault *vmf, swp_entry_t entry)
+{
+	unsigned long margin, reserve;
+	struct mem_cgroup *memcg;
+	struct joint_state *s;
+
+	if (!joint_enabled() || mem_cgroup_disabled())
+		return;
+	memcg = swapin_charge_target(vmf->vma->vm_mm, entry);
+	s = &memcg->vmstats->joint;
+	reserve = READ_ONCE(reserve_gate_pages) ?: 512;
+	joint_memory_margin(memcg, &margin);
+	joint_fault(s, vmf, margin < reserve);
+	joint_tick(memcg, s);
+	css_put(&memcg->css);
 }
 
 unsigned long joint_anon_orders(struct vm_area_struct *vma, unsigned long orders)

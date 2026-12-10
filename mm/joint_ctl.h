@@ -2,7 +2,26 @@
 #ifndef MM_JOINT_CTL_H
 #define MM_JOINT_CTL_H
 
+enum cold_ro_stat {
+	COLD_RO_TO_CACHE, COLD_WR_DIRECT_O0, COLD_STREAM_DIRECT,
+	COLD_CACHE_HITS, COLD_CLEAN_RECLAIM_PAGES, COLD_OUT_OF_SCOPE,
+	COLD_RO_NR_STATS,
+};
+
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+extern u32 joint_cold_ro_swapcache;
+static inline u32 joint_cold_ro_mode(void)
+{
+	return READ_ONCE(joint_cold_ro_swapcache);
+}
+
+void joint_cold_ro_count(enum cold_ro_stat stat, unsigned long n);
+bool joint_task_stream_check(struct mm_struct *mm, unsigned long addr);
+void joint_task_stream_reset(void);
+void joint_task_stream_record_order(unsigned int order);
+unsigned int joint_memcg_cap(struct mm_struct *mm, swp_entry_t entry);
+void joint_observe_fault(struct vm_fault *vmf, swp_entry_t entry);
+
 extern u32 residency_probe_mode, probe_shift;
 extern unsigned int joint_ctl_enable;
 extern u32 joint_stream_relax_mode;
@@ -75,6 +94,24 @@ static inline void joint_before_clear(struct folio *folio, struct vm_area_struct
 		joint_harvest(folio, vma, addr, ptep, -1);
 }
 #else
+static inline u32 joint_cold_ro_mode(void) { return 0; }
+static inline void joint_cold_ro_count(enum cold_ro_stat stat, unsigned long n) {}
+static inline bool joint_task_stream_check(struct mm_struct *mm,
+					   unsigned long addr)
+{
+	return false;
+}
+
+static inline void joint_task_stream_reset(void) {}
+static inline void joint_task_stream_record_order(unsigned int order) {}
+static inline unsigned int joint_memcg_cap(struct mm_struct *mm,
+					   swp_entry_t entry)
+{
+	return 0;
+}
+
+static inline void joint_observe_fault(struct vm_fault *vmf, swp_entry_t entry) {}
+
 static inline unsigned long joint_anon_orders(struct vm_area_struct *vma,
 					      unsigned long orders)
 {
