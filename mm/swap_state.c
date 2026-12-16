@@ -25,6 +25,7 @@
 #include <linux/shmem_fs.h>
 #include "internal.h"
 #include "hermit_retain.h"
+#include "joint_ctl.h"
 #include "swap_table.h"
 #include "swap.h"
 
@@ -66,6 +67,28 @@ static bool enable_vma_readahead __read_mostly = true;
 	(atomic_long_read(&(vma)->swap_readahead_info) ?: 4)
 
 static atomic_t swapin_readahead_hits = ATOMIC_INIT(4);
+
+#ifdef CONFIG_HERMIT
+DECLARE_WAIT_QUEUE_HEAD(swapcache_wq);
+
+void hermit_wait_swapcache(struct swap_info_struct *si, swp_entry_t entry, int nr)
+{
+	DEFINE_WAIT(wait);
+
+	/* Queue before checking so a concurrent publish or clear can wake us. */
+	prepare_to_wait(&swapcache_wq, &wait, TASK_UNINTERRUPTIBLE);
+	for (; nr; nr--, entry.val++) {
+		if (!(READ_ONCE(si->swap_map[swp_offset(entry)]) & SWAP_HAS_CACHE))
+			continue;
+		if (swp_tb_is_folio(swap_table_get(__swap_entry_to_cluster(entry),
+						   swp_cluster_offset(entry))))
+			break;
+		schedule_timeout(1);
+		break;
+	}
+	finish_wait(&swapcache_wq, &wait);
+}
+#endif
 
 void show_swap_cache_info(void)
 {
@@ -127,8 +150,9 @@ void *swap_cache_get_shadow(swp_entry_t entry)
  * swap_cache_add_folio - Add a folio into the swap cache.
  * @folio: The folio to be added.
  * @entry: The swap entry corresponding to the folio.
- * @gfp: gfp_mask for XArray node allocation.
  * @shadowp: If a shadow is found, return the shadow.
+ * @wake: Wake Hermit waiters here. A caller holding the PTL must pass
+ * false and wake them after dropping the PTL.
  *
  * Context: Caller must ensure @entry is valid and protect the swap device
  * with reference count or locks.
@@ -136,7 +160,7 @@ void *swap_cache_get_shadow(swp_entry_t entry)
  * SWAP_HAS_CACHE bit to avoid race or conflict.
  */
 void swap_cache_add_folio(struct folio *folio, swp_entry_t entry,
-			  void **shadowp)
+			  void **shadowp, bool wake)
 {
 	HERMIT_ADC_SCOPE(ADC_ADD_TO_SWAPCACHE);
 	void *shadow = NULL;
@@ -165,6 +189,10 @@ void swap_cache_add_folio(struct folio *folio, swp_entry_t entry,
 	folio_set_swapcache(folio);
 	folio->swap = entry;
 	swap_cluster_unlock(ci);
+#ifdef CONFIG_HERMIT
+	if (wake && wq_has_sleeper(&swapcache_wq))
+		wake_up_all(&swapcache_wq);
+#endif
 
 	node_stat_mod_folio(folio, NR_FILE_PAGES, nr_pages);
 	lruvec_stat_mod_folio(folio, NR_SWAPCACHE, nr_pages);
@@ -482,7 +510,12 @@ struct folio *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 		 * __read_swap_cache_async(), which has set SWAP_HAS_CACHE
 		 * in swap_map, but not yet added its folio to swap cache.
 		 */
+#ifdef CONFIG_HERMIT
+		joint_cold_ro_count(COLD_CACHE_WAIT, 1);
+		hermit_wait_swapcache(si, entry, 1);
+#else
 		schedule_timeout_uninterruptible(1);
+#endif
 	}
 
 	/*
@@ -494,7 +527,7 @@ struct folio *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 	if (mem_cgroup_swapin_charge_folio(new_folio, NULL, gfp_mask, entry))
 		goto fail_unlock;
 
-	swap_cache_add_folio(new_folio, entry, &shadow);
+	swap_cache_add_folio(new_folio, entry, &shadow, true);
 	memcg1_swapin(entry, 1);
 
 	if (shadow)
@@ -509,7 +542,11 @@ got_folio:
 	goto put_and_return;
 
 fail_unlock:
+#ifdef CONFIG_HERMIT
+	swapcache_clear(si, entry, 1);
+#else
 	put_swap_folio(new_folio, entry);
+#endif
 	folio_unlock(new_folio);
 put_and_return:
 	if (!(*new_page_allocated) && new_folio)

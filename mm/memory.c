@@ -4770,7 +4770,9 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote,
 	return alloc_swap_folio_common(vmf, observe_remote, &stream_dec, false);
 }
 
+#ifndef CONFIG_HERMIT
 static DECLARE_WAIT_QUEUE_HEAD(swapcache_wq);
+#endif
 
 #ifdef CONFIG_HERMIT
 /* swapcache_prepare pins every slot until this fault either publishes
@@ -4908,7 +4910,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	HERMIT_ADC_SCOPE(ADC_TOTAL_PF);
 	struct vm_area_struct *vma = vmf->vma;
 	struct folio *swapcache, *folio = NULL;
+#ifndef CONFIG_HERMIT
 	DECLARE_WAITQUEUE(wait, current);
+#endif
 	struct page *page;
 	struct swap_info_struct *si = NULL;
 	struct joint_stream_decision stream_dec = {};
@@ -5148,9 +5152,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 					 * Relax a bit to prevent rapid
 					 * repeated page faults.
 					 */
+#ifdef CONFIG_HERMIT
+					joint_cold_ro_count(COLD_DIRECT_WAIT, 1);
+					hermit_wait_swapcache(si, entry, nr_pages);
+#else
 					add_wait_queue(&swapcache_wq, &wait);
 					schedule_timeout_uninterruptible(1);
 					remove_wait_queue(&swapcache_wq, &wait);
+#endif
 					goto out_page;
 				}
 				need_clear_cache = true;
@@ -5533,7 +5542,7 @@ check_folio:
 		HERMIT_ADC_SCOPE(ADC_SETPTE);
 #ifdef CONFIG_HERMIT
 		if (retain) {
-			swap_cache_add_folio(folio, entry, &shadow);
+			swap_cache_add_folio(folio, entry, &shadow, false);
 			need_clear_cache = false;
 			hermit_retain_publish(folio);
 		}
@@ -5599,12 +5608,17 @@ out:
 	/* Clear the swap cache pin for direct swapin after PTL unlock */
 	if (need_clear_cache) {
 		swapcache_clear(si, entry, nr_pages);
+#ifndef CONFIG_HERMIT
 		if (waitqueue_active(&swapcache_wq))
 			wake_up(&swapcache_wq);
+#endif
 	}
 	if (si)
 		put_swap_device(si);
 #ifdef CONFIG_HERMIT
+	/* The retained folio was published under the PTL. */
+	if (retain && wq_has_sleeper(&swapcache_wq))
+		wake_up_all(&swapcache_wq);
 	hermit_latency_add(hermit_swap_fault ?
 				   (hermit_major_fault ? HMT_LAT_SWAP_MAJOR :
 							 HMT_LAT_SWAP_MINOR) :
@@ -5629,8 +5643,10 @@ out_release:
 	}
 	if (need_clear_cache) {
 		swapcache_clear(si, entry, nr_pages);
+#ifndef CONFIG_HERMIT
 		if (waitqueue_active(&swapcache_wq))
 			wake_up(&swapcache_wq);
+#endif
 	}
 	if (si)
 		put_swap_device(si);

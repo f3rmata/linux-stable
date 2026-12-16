@@ -44,6 +44,7 @@
 #include <linux/plist.h>
 #ifdef CONFIG_HERMIT
 #include <linux/hermit_backend.h>
+#include <linux/irq_work.h>
 #endif
 
 #include <asm/tlbflush.h>
@@ -1476,7 +1477,7 @@ again:
 	if (!entry.val)
 		return -ENOMEM;
 
-	swap_cache_add_folio(folio, entry, NULL);
+	swap_cache_add_folio(folio, entry, NULL, true);
 
 	return 0;
 
@@ -1772,6 +1773,15 @@ void swap_free_nr(swp_entry_t entry, int nr_pages)
 	}
 }
 
+#ifdef CONFIG_HERMIT
+static void swapcache_wake_workfn(struct irq_work *work)
+{
+	wake_up_all(&swapcache_wq);
+}
+
+static DEFINE_IRQ_WORK(swapcache_wake_work, swapcache_wake_workfn);
+#endif
+
 /*
  * Called after dropping swapcache to decrease refcnt to swap entries.
  */
@@ -1785,6 +1795,11 @@ void put_swap_folio(struct folio *folio, swp_entry_t entry)
 		return;
 
 	swap_entries_put_cache(si, entry, size);
+#ifdef CONFIG_HERMIT
+	/* folio_free_swap() can reach here with a page table lock held. */
+	if (wq_has_sleeper(&swapcache_wq))
+		irq_work_queue(&swapcache_wake_work);
+#endif
 }
 
 int __swap_count(swp_entry_t entry)
@@ -3862,6 +3877,10 @@ int swapcache_prepare(swp_entry_t entry, int nr)
 void swapcache_clear(struct swap_info_struct *si, swp_entry_t entry, int nr)
 {
 	swap_entries_put_cache(si, entry, nr);
+#ifdef CONFIG_HERMIT
+	if (wq_has_sleeper(&swapcache_wq))
+		wake_up_all(&swapcache_wq);
+#endif
 }
 
 /*

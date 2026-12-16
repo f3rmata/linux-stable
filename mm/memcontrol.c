@@ -1410,6 +1410,9 @@ static void hermit_reclaim_workfn(struct work_struct *work)
 		headroom = hermit_reclaim_watermarks(memcg).high;
 		if (!headroom || margin >= headroom)
 			break;
+		if (hwork != &memcg->hermit_reclaim_work[0] &&
+		    page_counter_read(&memcg->memory) > READ_ONCE(memcg->memory.max))
+			break;
 
 		/* Split the current deficit across the active workers. */
 		nr_workers = hermit_reclaim_nr_workers();
@@ -1435,6 +1438,8 @@ static void hermit_reclaim_workfn(struct work_struct *work)
 	spin_lock_irqsave(&hwork->lock, flags);
 	if (made_progress && hmt_ctl_flag(HMT_APT_RECLAIM) && headroom &&
 	    !css_is_dying(&memcg->css) && mem_cgroup_margin(memcg) < headroom &&
+	    (hwork == &memcg->hermit_reclaim_work[0] ||
+	     page_counter_read(&memcg->memory) <= READ_ONCE(memcg->memory.max)) &&
 	    hwork->requeues < HMT_MAX_RECLAIM_REQUEUES &&
 	    queue_work(system_unbound_wq, &hwork->work)) {
 		hwork->requeues++;

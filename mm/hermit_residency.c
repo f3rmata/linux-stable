@@ -92,6 +92,8 @@ static const char * const cold_ro_names[] = {
 	[COLD_OUT_OF_SCOPE] = "out_of_scope",
 	[COLD_STREAM_STAGE2] = "stream_stage2",
 	[COLD_STREAM_O0_CACHE] = "stream_o0_to_cache",
+	[COLD_CACHE_WAIT] = "cache_wait",
+	[COLD_DIRECT_WAIT] = "direct_wait",
 };
 
 static_assert(ARRAY_SIZE(cold_ro_names) == COLD_RO_NR_STATS);

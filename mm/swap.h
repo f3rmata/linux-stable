@@ -215,6 +215,10 @@ int swap_writeout(struct folio *folio, struct swap_iocb **swap_plug);
 void __swap_writepage(struct folio *folio, struct swap_iocb **swap_plug);
 
 /* linux/mm/swap_state.c */
+#ifdef CONFIG_HERMIT
+extern wait_queue_head_t swapcache_wq;
+void hermit_wait_swapcache(struct swap_info_struct *si, swp_entry_t entry, int nr);
+#endif
 extern struct address_space swap_space __read_mostly;
 static inline struct address_space *swap_address_space(swp_entry_t entry)
 {
@@ -265,7 +269,7 @@ static inline bool folio_matches_swap_entry(const struct folio *folio,
 struct folio *swap_cache_get_folio(swp_entry_t entry);
 void *swap_cache_get_shadow(swp_entry_t entry);
 void swap_cache_add_folio(struct folio *folio, swp_entry_t entry,
-			  void **shadow);
+			  void **shadow, bool wake);
 void swap_cache_del_folio(struct folio *folio);
 /* Below helpers require the caller to lock and pass in the swap cluster. */
 void __swap_cache_del_folio(struct swap_cluster_info *ci, struct folio *folio,
@@ -449,7 +453,7 @@ static inline void *swap_cache_get_shadow(swp_entry_t entry)
 }
 
 static inline void swap_cache_add_folio(struct folio *folio, swp_entry_t entry,
-					void **shadow)
+					void **shadow, bool wake)
 {
 }
 
