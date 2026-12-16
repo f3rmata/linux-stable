@@ -47,6 +47,8 @@ struct heat_region {
 static_assert(sizeof(struct heat_region) <= 400);
 
 DEFINE_STATIC_KEY_FALSE(hermit_history_allocated);
+DEFINE_STATIC_KEY_FALSE(hermit_mthp_tracking_key);
+DEFINE_STATIC_KEY_FALSE(hermit_mthp_collapse_key);
 static struct heat_region *history;
 static raw_spinlock_t locks[256];
 static DEFINE_MUTEX(config_lock);
@@ -72,7 +74,7 @@ static DEFINE_PER_CPU(u64, neighbour_hits);
 static DEFINE_PER_CPU(u64, ra_hits);
 static DEFINE_PER_CPU(u64, split_stream_skip);
 static atomic64_t collapse_flush_saved;
-atomic64_t hermit_epoch_bumps;
+DEFINE_PER_CPU(u64, hermit_epoch_bumps);
 static atomic64_t split_contended, split_reject, split_unmapped;
 static atomic64_t split_all_cold, split_too_hot, split_cooldown, split_low_samples;
 static atomic64_t split_no_order, split_alloc_fail, split_cold_pages;
@@ -321,24 +323,36 @@ static unsigned int bucket(struct mm_struct *mm, unsigned long addr)
 		       HASH_BITS_MTHP);
 }
 
+/* Called under the raw bucket lock. A grace period after disabling the key
+ * drains any table access that could overlap the next bulk reset.
+ */
+static struct heat_region *history_bucket(unsigned int b)
+{
+	if (!static_branch_unlikely(&hermit_history_allocated))
+		return NULL;
+	return smp_load_acquire(&history) + b;
+}
+
 static const struct heat_region *lookup_readonly(struct mm_struct *mm,
 						 unsigned long addr, unsigned int b)
 {
-	const struct heat_region *r = &history[b];
+	const struct heat_region *r = history_bucket(b);
 	unsigned long base = ALIGN_DOWN(addr, REGION_PAGES * PAGE_SIZE);
 	u64 epoch = atomic64_read(&mm->hermit_mapping_epoch);
 
-	if (r->ctx == mm->context.ctx_id && r->epoch == epoch && r->base == base)
+	if (r && r->ctx == mm->context.ctx_id && r->epoch == epoch && r->base == base)
 		return r;
 	return NULL;
 }
 
 static struct heat_region *lookup(struct mm_struct *mm, unsigned long addr, unsigned int b)
 {
-	struct heat_region *r = &history[b];
+	struct heat_region *r = history_bucket(b);
 	u64 epoch = atomic64_read(&mm->hermit_mapping_epoch);
 	unsigned long base = ALIGN_DOWN(addr, REGION_PAGES * PAGE_SIZE);
 
+	if (!r)
+		return NULL;
 	if (r->ctx != mm->context.ctx_id || r->epoch != epoch || r->base != base) {
 		if (r->ctx && (r->ctx != mm->context.ctx_id || r->base != base))
 			atomic64_inc(&region_evictions);
@@ -418,11 +432,12 @@ void hermit_mthp_recheck_miss(struct mm_struct *mm, unsigned long addr,
 {
 	unsigned int b = bucket(mm, addr);
 	raw_spinlock_t *lock = &locks[b % ARRAY_SIZE(locks)];
-	struct heat_region *r = &history[b];
+	struct heat_region *r;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(lock, flags);
-	if (r->ctx == mm->context.ctx_id &&
+	r = history_bucket(b);
+	if (r && r->ctx == mm->context.ctx_id &&
 	    r->epoch == atomic64_read(&mm->hermit_mapping_epoch) &&
 	    r->base == ALIGN_DOWN(addr, REGION_PAGES * PAGE_SIZE))
 		r->observed[observed_group(addr, order)] = 0;
@@ -444,9 +459,11 @@ static void record(struct mm_struct *mm, unsigned long addr, enum observation ki
 	unsigned long flags;
 	struct heat_region *r;
 
-	if (!smp_load_acquire(&history) || !raw_spin_trylock_irqsave(lock, flags))
+	if (!raw_spin_trylock_irqsave(lock, flags))
 		return;
 	r = lookup(mm, addr, b);
+	if (!r)
+		goto unlock;
 	switch (kind) {
 	case SAMPLE: {
 		u32 now32 = stamp_now();
@@ -480,6 +497,7 @@ static void record(struct mm_struct *mm, unsigned long addr, enum observation ki
 		this_cpu_inc(ra_hits);
 		break;
 	}
+unlock:
 	raw_spin_unlock_irqrestore(lock, flags);
 }
 
@@ -518,6 +536,10 @@ enum hermit_density hermit_mthp_dense(struct mm_struct *mm, unsigned long addr,
 
 	raw_spin_lock_irqsave(lock, flags);
 	r = lookup(mm, addr, b);
+	if (!r) {
+		raw_spin_unlock_irqrestore(lock, flags);
+		return HERMIT_SPARSE;
+	}
 	now = jiffies;
 	now32 = stamp_now();
 	lost = !r->observed[group];
@@ -570,6 +592,8 @@ static void resized(struct mm_struct *mm, unsigned long addr, bool merge)
 
 	raw_spin_lock_irqsave(lock, flags);
 	r = lookup(mm, addr, b);
+	if (!r)
+		goto unlock;
 	if (recent32(merge ? r->split : r->merged, 5 * HZ))
 		atomic64_inc(merge ? &merge_after_split : &split_after_merge);
 	if (merge)
@@ -577,6 +601,7 @@ static void resized(struct mm_struct *mm, unsigned long addr, bool merge)
 	else
 		r->split = stamp_now();
 	memset(r->observed, 0, sizeof(r->observed));
+unlock:
 	raw_spin_unlock_irqrestore(lock, flags);
 }
 
@@ -1201,6 +1226,27 @@ enum control {
 	LOAD_PERIOD, SPLIT_MIN_ORDER, AGE_SPLIT_ENABLE, PMD_SPLIT_MAX_CAP,
 	PMD_MIN_SAMPLES, PMD_COLLISION_PCT, PMD_LOCAL_SPAN,
 };
+
+static void sync_mthp_static_keys(void)
+{
+	bool tracking = hermit_split_enabled || hermit_collapse_orders || hermit_age_split_enabled;
+	bool any_active = tracking || pebs_enabled;
+
+	lockdep_assert_held(&config_lock);
+	if (tracking)
+		static_branch_enable(&hermit_mthp_tracking_key);
+	else
+		static_branch_disable(&hermit_mthp_tracking_key);
+	if (hermit_collapse_orders)
+		static_branch_enable(&hermit_mthp_collapse_key);
+	else
+		static_branch_disable(&hermit_mthp_collapse_key);
+	if (history && any_active)
+		static_branch_enable(&hermit_history_allocated);
+	else
+		static_branch_disable(&hermit_history_allocated);
+}
+
 static int control_set(void *data, u64 value)
 {
 	unsigned long knob = (unsigned long)data;
@@ -1223,15 +1269,23 @@ static int control_set(void *data, u64 value)
 	    (knob == DENSITY && (!value || value > 100)) || value > U32_MAX)
 		return -EINVAL;
 	mutex_lock(&config_lock);
-	if (value && (knob <= PEBS || knob == AGE_SPLIT_ENABLE) && !history) {
-		struct heat_region *table = vzalloc(array_size(BIT(HASH_BITS_MTHP), sizeof(*table)));
+	if (value && (knob <= PEBS || knob == AGE_SPLIT_ENABLE) &&
+	    !static_key_enabled(&hermit_history_allocated)) {
+		struct heat_region *table = history;
+		size_t bytes = array_size(BIT(HASH_BITS_MTHP), sizeof(*history));
 
-		if (!table) {
-			ret = -ENOMEM;
-			goto out;
+		if (table) {
+			synchronize_rcu();
+			memset(history, 0, bytes);
+		} else {
+			table = vzalloc(bytes);
+			if (!table) {
+				ret = -ENOMEM;
+				goto out;
+			}
 		}
-		static_branch_enable(&hermit_history_allocated);
 		smp_store_release(&history, table);
+		static_branch_enable(&hermit_history_allocated);
 	}
 	switch (knob) {
 	case SPLIT:
@@ -1241,6 +1295,9 @@ static int control_set(void *data, u64 value)
 		unsigned int old = hermit_collapse_orders;
 
 		WRITE_ONCE(hermit_collapse_orders, value);
+		/* start_stop_khugepaged() and enrollment consult hermit_mthp_orders(). */
+		if (value)
+			sync_mthp_static_keys();
 		ret = start_stop_khugepaged();
 		if (ret)
 			WRITE_ONCE(hermit_collapse_orders, old);
@@ -1317,6 +1374,7 @@ static int control_set(void *data, u64 value)
 			store_event = value;
 	}
 out:
+	sync_mthp_static_keys();
 	mutex_unlock(&config_lock);
 	return ret;
 }
@@ -1378,9 +1436,11 @@ static int mthp_stats_show(struct seq_file *s, void *v)
 	s64 total_sampled = 0, total_offered = 0, total_neighbour_hits = 0;
 	s64 total_ra_hits = 0, total_split_stream_skip = 0;
 	u64 total_pte_large = 0, total_pte_sparse = 0, total_pmd_young = 0;
+	u64 epoch_bumps = 0;
 	int cpu;
 
 	for_each_possible_cpu(cpu) {
+		epoch_bumps += READ_ONCE(per_cpu(hermit_epoch_bumps, cpu));
 		total_sampled += READ_ONCE(per_cpu(sampled, cpu));
 		total_offered += READ_ONCE(per_cpu(offered, cpu));
 		total_neighbour_hits += READ_ONCE(per_cpu(neighbour_hits, cpu));
@@ -1401,7 +1461,7 @@ static int mthp_stats_show(struct seq_file *s, void *v)
 		   total_ra_hits, total_offered, total_neighbour_hits);
 	seq_printf(s, "collapse_flush_saved %lld\n",
 		   atomic64_read(&collapse_flush_saved));
-	seq_printf(s, "epoch_bumps %lld\n", atomic64_read(&hermit_epoch_bumps));
+	seq_printf(s, "epoch_bumps %llu\n", epoch_bumps);
 	seq_printf(s, "region_evictions %lld\n", atomic64_read(&region_evictions));
 	seq_printf(s, "split_contended %lld\n", atomic64_read(&split_contended));
 	seq_printf(s, "split_reject %lld\n", atomic64_read(&split_reject));

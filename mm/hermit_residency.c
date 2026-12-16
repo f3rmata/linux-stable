@@ -68,9 +68,17 @@ DEFINE_SHOW_STORE_ATTRIBUTE(residency);
 #if defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 /* Serialize debugfs writers so repeated nonzero writes preserve the epoch. */
 static DEFINE_MUTEX(joint_enable_lock);
+DEFINE_STATIC_KEY_FALSE(joint_cold_ro_key);
+DEFINE_STATIC_KEY_FALSE(joint_ctl_key);
+DEFINE_STATIC_KEY_FALSE(joint_anon_cap_key);
 u64 joint_enabled_since_ns __read_mostly;
 u32 joint_stream_relax_mode __read_mostly = 2;
-u32 joint_task_stream_runs __read_mostly = 3;
+u32 joint_task_stream_runs __read_mostly = 12;
+u32 joint_coalesce_min_run __read_mostly = 24;
+u32 joint_stream_max_gap __read_mostly = 4;
+u32 joint_stream_stage1_order __read_mostly = 6;
+u32 joint_stream_stage2_pages __read_mostly = 1024;
+u32 joint_stream_hit_advance __read_mostly;
 u32 joint_anon_cap_enable __read_mostly;
 u32 joint_cold_ro_swapcache __read_mostly;
 
@@ -82,6 +90,8 @@ static const char * const cold_ro_names[] = {
 	[COLD_CACHE_HITS] = "cache_hits",
 	[COLD_CLEAN_RECLAIM_PAGES] = "clean_reclaim_pages",
 	[COLD_OUT_OF_SCOPE] = "out_of_scope",
+	[COLD_STREAM_STAGE2] = "stream_stage2",
+	[COLD_STREAM_O0_CACHE] = "stream_o0_to_cache",
 };
 
 static_assert(ARRAY_SIZE(cold_ro_names) == COLD_RO_NR_STATS);
@@ -101,7 +111,12 @@ static int cold_ro_mode_set(void *unused, u64 value)
 {
 	if (value > 2)
 		return -EINVAL;
+	guard(mutex)(&joint_enable_lock);
 	WRITE_ONCE(joint_cold_ro_swapcache, value);
+	if (value)
+		static_branch_enable(&joint_cold_ro_key);
+	else
+		static_branch_disable(&joint_cold_ro_key);
 	return 0;
 }
 DEFINE_DEBUGFS_ATTRIBUTE(cold_ro_mode_fops, cold_ro_mode_get, cold_ro_mode_set,
@@ -144,9 +159,14 @@ static int anon_cap_get(void *unused, u64 *value)
 
 static int anon_cap_set(void *unused, u64 value)
 {
-	if (value > 1)
+	if (value > 2)
 		return -EINVAL;
+	guard(mutex)(&joint_enable_lock);
 	WRITE_ONCE(joint_anon_cap_enable, value);
+	if (value)
+		static_branch_enable(&joint_anon_cap_key);
+	else
+		static_branch_disable(&joint_anon_cap_key);
 	return 0;
 }
 DEFINE_DEBUGFS_ATTRIBUTE(anon_cap_fops, anon_cap_get, anon_cap_set, "%llu\n");
@@ -167,21 +187,27 @@ static int stream_relax_mode_set(void *unused, u64 value)
 DEFINE_DEBUGFS_ATTRIBUTE(stream_relax_mode_fops, stream_relax_mode_get,
 			 stream_relax_mode_set, "%llu\n");
 
-static int task_stream_runs_get(void *unused, u64 *value)
+static int stream_knob_get(void *data, u64 *value)
 {
-	*value = READ_ONCE(joint_task_stream_runs);
+	*value = READ_ONCE(*(u32 *)data);
 	return 0;
 }
 
-static int task_stream_runs_set(void *unused, u64 value)
+static int stream_knob_set(void *data, u64 value)
 {
-	if (value > 15)
+	u32 *knob = data;
+
+	if ((knob == &joint_task_stream_runs && value > 64) ||
+	    (knob == &joint_coalesce_min_run && (value < 1 || value > 255)) ||
+	    (knob == &joint_stream_max_gap && (value < 1 || value > 512)) ||
+	    (knob == &joint_stream_stage1_order && (value < 2 || value > 9)) ||
+	    (knob == &joint_stream_stage2_pages && value > 65536) ||
+	    (knob == &joint_stream_hit_advance && value > 1))
 		return -EINVAL;
-	WRITE_ONCE(joint_task_stream_runs, value);
+	WRITE_ONCE(*knob, value);
 	return 0;
 }
-DEFINE_DEBUGFS_ATTRIBUTE(task_stream_runs_fops, task_stream_runs_get,
-			 task_stream_runs_set, "%llu\n");
+DEFINE_DEBUGFS_ATTRIBUTE(stream_knob_fops, stream_knob_get, stream_knob_set, "%llu\n");
 
 static int joint_enable_get(void *unused, u64 *value)
 {
@@ -197,6 +223,10 @@ static int joint_enable_set(void *unused, u64 value)
 	if (!!value != joint_enabled())
 		smp_store_release(&joint_enabled_since_ns, value ? ktime_get_ns() : 0);
 	WRITE_ONCE(joint_ctl_enable, value);
+	if (value)
+		static_branch_enable(&joint_ctl_key);
+	else
+		static_branch_disable(&joint_ctl_key);
 	mutex_unlock(&joint_enable_lock);
 	return 0;
 }
@@ -241,8 +271,18 @@ void hermit_residency_init(struct dentry *root)
 	debugfs_create_file("joint_ctl_enable", rw, root, NULL, &joint_enable_fops);
 	debugfs_create_file("joint_stream_relax_mode", rw, root, NULL,
 			    &stream_relax_mode_fops);
-	debugfs_create_file("joint_task_stream_runs", rw, root, NULL,
-			    &task_stream_runs_fops);
+	debugfs_create_file("joint_task_stream_runs", rw, root, &joint_task_stream_runs,
+			    &stream_knob_fops);
+	debugfs_create_file("joint_coalesce_min_run", rw, root, &joint_coalesce_min_run,
+			    &stream_knob_fops);
+	debugfs_create_file("joint_stream_max_gap", rw, root, &joint_stream_max_gap,
+			    &stream_knob_fops);
+	debugfs_create_file("joint_stream_stage1_order", rw, root, &joint_stream_stage1_order,
+			    &stream_knob_fops);
+	debugfs_create_file("joint_stream_stage2_pages", rw, root, &joint_stream_stage2_pages,
+			    &stream_knob_fops);
+	debugfs_create_file("joint_stream_hit_advance", rw, root, &joint_stream_hit_advance,
+			    &stream_knob_fops);
 	debugfs_create_file("joint_ctl_stats", 0400, root, NULL, &joint_stats_fops);
 #endif
 	debugfs_create_ulong("reserve_gate_pages", rw, root, &reserve_gate_pages);

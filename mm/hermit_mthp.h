@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/compiler.h>
 #include <linux/jump_label.h>
+#include <linux/percpu.h>
 #include <linux/mm_types.h>
 struct folio;
 struct mm_struct;
@@ -27,7 +28,9 @@ enum hermit_recheck_miss {
 
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_THP_SWAP)
 DECLARE_STATIC_KEY_FALSE(hermit_history_allocated);
-extern atomic64_t hermit_epoch_bumps;
+DECLARE_STATIC_KEY_FALSE(hermit_mthp_tracking_key);
+DECLARE_STATIC_KEY_FALSE(hermit_mthp_collapse_key);
+DECLARE_PER_CPU(u64, hermit_epoch_bumps);
 /* PEBS can collect while resizing is off. VA reuse must discard such samples
  * even across a disable/enable cycle in the same address space.
  */
@@ -35,7 +38,7 @@ static inline void hermit_mthp_invalidate(struct mm_struct *mm)
 {
 	if (static_branch_unlikely(&hermit_history_allocated)) {
 		atomic64_inc(&mm->hermit_mapping_epoch);
-		atomic64_inc(&hermit_epoch_bumps);
+		this_cpu_inc(hermit_epoch_bumps);
 	}
 }
 extern bool hermit_split_enabled;
@@ -44,12 +47,12 @@ extern unsigned int hermit_collapse_orders;
 extern bool hermit_prefetch_feedback;
 static inline unsigned int hermit_mthp_orders(void)
 {
-	return READ_ONCE(hermit_collapse_orders);
+	return static_branch_unlikely(&hermit_mthp_collapse_key) ?
+		READ_ONCE(hermit_collapse_orders) : 0U;
 }
 static inline bool hermit_mthp_tracking(void)
 {
-	return READ_ONCE(hermit_split_enabled) || READ_ONCE(hermit_collapse_orders) ||
-	       READ_ONCE(hermit_age_split_enabled);
+	return static_branch_unlikely(&hermit_mthp_tracking_key);
 }
 
 static inline bool hermit_mthp_age_split_enabled(void)

@@ -1676,8 +1676,10 @@ struct task_struct {
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 	struct {
 		u64 mm_id;
-		unsigned long last_addr;
-		unsigned long last_reg;
+		unsigned long vma_start;
+		unsigned long vma_end;
+		unsigned long last_page;
+		u32 stream_pages;
 		u8 run;
 		u8 last_order;
 	} hermit_stream;

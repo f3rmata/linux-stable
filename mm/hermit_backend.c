@@ -687,6 +687,9 @@ struct hermit_va_window {
 static struct hermit_va_bucket hermit_va_slots[1 << HERMIT_VA_SLOT_BITS];
 static struct hermit_va_bucket hermit_va_windows[1 << HERMIT_VA_WINDOW_BITS];
 static struct kmem_cache *hermit_va_slot_cache, *hermit_va_window_cache;
+DEFINE_STATIC_KEY_FALSE(hermit_va_reserve_key);
+EXPORT_SYMBOL_GPL(hermit_va_reserve_key);
+static DEFINE_MUTEX(hermit_va_knob_lock);
 static u32 hermit_va_reserve_pages, hermit_va_window_order = 2,
 	   hermit_va_reserve_ms;
 static atomic_long_t hermit_va_pages_reserved;
@@ -747,8 +750,8 @@ static void hermit_va_arm_sweep(void)
 }
 
 /* Called under the page table lock, so nothing here may sleep. */
-void hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
-			  unsigned long address)
+void __hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
+			    unsigned long address)
 {
 	struct hermit_va_bucket *b;
 	struct hermit_va_slot *slot, *pos;
@@ -787,7 +790,7 @@ duplicate:
 	spin_unlock(&b->lock);
 	kmem_cache_free(hermit_va_slot_cache, slot);
 }
-EXPORT_SYMBOL_GPL(hermit_va_note_unmap);
+EXPORT_SYMBOL_GPL(__hermit_va_note_unmap);
 
 /* Frees a run the allocator still owns. The caller owns pages_reserved. */
 static void hermit_va_release(struct hermit_pool *pool, unsigned long start,
@@ -1024,9 +1027,11 @@ static const struct file_operations hermit_va_stats_fops = {
 static int hermit_va_knob_set(void *data, u64 value)
 {
 	u32 *knob = data;
-	u32 nr = READ_ONCE(hermit_va_reserve_pages);
-	u32 order = READ_ONCE(hermit_va_window_order);
+	u32 nr, order;
 
+	guard(mutex)(&hermit_va_knob_lock);
+	nr = hermit_va_reserve_pages;
+	order = hermit_va_window_order;
 	if (knob == &hermit_va_window_order) {
 		if (value != 2 && value != 4 && value != 9)
 			return -EINVAL;
@@ -1039,6 +1044,12 @@ static int hermit_va_knob_set(void *data, u64 value)
 		return -EINVAL;
 	}
 	WRITE_ONCE(*knob, value);
+	if (knob == &hermit_va_reserve_pages && !!nr != !!value) {
+		if (value)
+			static_branch_enable(&hermit_va_reserve_key);
+		else
+			static_branch_disable(&hermit_va_reserve_key);
+	}
 	return 0;
 }
 
@@ -1093,7 +1104,7 @@ static int hermit_prepare_entries(swp_entry_t entry, unsigned int nr,
 	rcu_read_lock();
 	pool = rcu_dereference(hermit_pool);
 	ret = -ENOENT;
-	if (nr == 1 && !batch)
+	if (nr == 1 && !batch && static_branch_unlikely(&hermit_va_reserve_key))
 		ret = hermit_va_reserve_take(pool, entry, &start);
 	if (ret)
 		ret = hermit_alloc_extent(pool, nr, &start);

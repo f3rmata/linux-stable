@@ -964,6 +964,9 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 
 #ifdef CONFIG_MEMCG
 	tsk->active_memcg = NULL;
+#if defined(CONFIG_HERMIT) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+	memset(&tsk->hermit_stream, 0, sizeof(tsk->hermit_stream));
+#endif
 #endif
 
 #ifdef CONFIG_X86_BUS_LOCK_DETECT
@@ -2038,11 +2041,6 @@ copy_process(struct pid *pid, int trace, int node,
 		goto fork_out;
 #ifdef CONFIG_HERMIT
 	p->hermit_pf_ctx = NULL;
-#if defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
-	p->hermit_stream.mm_id = 0;
-	p->hermit_stream.run = 0;
-	p->hermit_stream.last_order = 0;
-#endif
 #endif
 	p->flags &= ~PF_KTHREAD;
 	if (args->kthread)

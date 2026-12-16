@@ -57,6 +57,7 @@
 #include <linux/memremap.h>
 #include <linux/mm_inline.h>
 #include <linux/swap_cgroup.h>
+#include <linux/userfaultfd_k.h>
 #include <linux/cpu.h>
 #include <linux/oom.h>
 #include <linux/lockdep.h>
@@ -5158,9 +5159,7 @@ static void joint_fault(struct joint_state *s, struct vm_fault *vmf, bool tight)
 
 void joint_task_stream_reset(void)
 {
-	current->hermit_stream.mm_id = 0;
-	current->hermit_stream.run = 0;
-	current->hermit_stream.last_order = 0;
+	memset(&current->hermit_stream, 0, sizeof(current->hermit_stream));
 }
 
 void joint_task_stream_record_order(unsigned int order)
@@ -5168,34 +5167,92 @@ void joint_task_stream_record_order(unsigned int order)
 	current->hermit_stream.last_order = min_t(unsigned int, order, PMD_ORDER);
 }
 
+static bool joint_stream_forward(struct mm_struct *mm, unsigned long page,
+				 unsigned long last_page)
+{
+	const typeof(current->hermit_stream) *s = &current->hermit_stream;
+
+	return s->run && s->mm_id == mm->context.ctx_id && page > last_page &&
+	       page - last_page <= READ_ONCE(joint_stream_max_gap);
+}
+
+static unsigned int joint_stream_order(u32 stream_pages)
+{
+	u32 stage2 = READ_ONCE(joint_stream_stage2_pages);
+
+	return stage2 && stream_pages >= stage2 ? PMD_ORDER : READ_ONCE(joint_stream_stage1_order);
+}
+
+bool joint_task_stream_eval(struct vm_fault *vmf, struct joint_stream_decision *d)
+{
+	const typeof(current->hermit_stream) *s = &current->hermit_stream;
+	struct vm_area_struct *vma = vmf->vma;
+	u32 need = READ_ONCE(joint_task_stream_runs);
+	u32 co_need = max_t(u32, need, READ_ONCE(joint_coalesce_min_run));
+
+	memset(d, 0, sizeof(*d));
+	if (!need)
+		return false;
+	d->vma_start = vma->vm_start;
+	d->vma_end = vma->vm_end;
+	d->run = 1;
+	if (s->vma_start == d->vma_start && s->vma_end == d->vma_end &&
+	    joint_stream_forward(vma->vm_mm, vmf->address >> PAGE_SHIFT, s->last_page)) {
+		d->run = min_t(unsigned int, s->run + 1, U8_MAX);
+		d->stream_pages = s->stream_pages;
+	}
+	d->valid = true;
+	d->admitted = d->run >= need;
+	d->coalesce_admitted = d->admitted && d->run >= co_need;
+	if (d->admitted)
+		d->max_order = joint_stream_order(d->stream_pages);
+	return d->admitted;
+}
+
+void joint_task_stream_commit(struct vm_fault *vmf, const struct joint_stream_decision *d,
+			      unsigned long start, unsigned int nr)
+{
+	typeof(current->hermit_stream) *s = &current->hermit_stream;
+
+	if (!d->valid || !nr)
+		return;
+	s->mm_id = vmf->vma->vm_mm->context.ctx_id;
+	s->vma_start = d->vma_start;
+	s->vma_end = d->vma_end;
+	s->last_page = (start >> PAGE_SHIFT) + nr - 1;
+	s->run = d->run;
+	s->last_order = min_t(unsigned int, ilog2(nr), PMD_ORDER);
+	s->stream_pages = d->admitted ? min_t(u32, d->stream_pages + nr, U32_MAX / 2) : 0;
+}
+
 bool joint_task_stream_check(struct mm_struct *mm, unsigned long addr)
 {
-	typeof(current->hermit_stream) *stream = &current->hermit_stream;
+	typeof(current->hermit_stream) *s = &current->hermit_stream;
 	u32 need = READ_ONCE(joint_task_stream_runs);
-	unsigned long reg = addr >> (PAGE_SHIFT + 4);
-	unsigned long max_reg_step;
-	u8 run = 0;
+	unsigned long page = addr >> PAGE_SHIFT;
+	unsigned int nr;
+	bool forward;
 
 	if (!need)
 		return false;
-	/* A large folio can cover several regions before the next fault. */
-	max_reg_step = stream->last_order > 4 ? BIT(stream->last_order - 4) : 1UL;
-	if (stream->mm_id == mm->context.ctx_id) {
-		if (reg == stream->last_reg && addr >= stream->last_addr) {
-			stream->last_addr = addr;
-			return stream->run >= need;
-		}
-		if (addr > stream->last_addr && reg > stream->last_reg &&
-		    reg - stream->last_reg <= max_reg_step)
-			run = min(stream->run + 1, 15);
-	}
-	stream->mm_id = mm->context.ctx_id;
-	stream->last_addr = addr;
-	stream->last_reg = reg;
-	stream->run = run;
-	if (!run)
-		stream->last_order = 0;
-	return run >= need;
+	if (joint_cold_ro_mode())
+		return joint_stream_forward(mm, page, s->last_page) &&
+		       addr >= s->vma_start && addr < s->vma_end &&
+		       (unsigned int)s->run + 1 >= need;
+
+	/* In standalone mode last_page is the demand page. Account for the
+	 * folio recorded after the preceding allocation before testing the gap.
+	 */
+	nr = 1U << s->last_order;
+	forward = !s->vma_end && joint_stream_forward(mm, page, s->last_page | (nr - 1));
+	s->stream_pages = forward && s->run >= need ?
+		min_t(u32, s->stream_pages + nr, U32_MAX / 2) : 0;
+	s->mm_id = mm->context.ctx_id;
+	s->vma_start = s->vma_end = 0;
+	s->last_page = page;
+	s->run = forward ? min_t(unsigned int, s->run + 1, U8_MAX) : 1;
+	s->last_order = 0;
+	return s->run >= need;
 }
 
 /* Only the elected fault drains the window. Other faults never wait. */
@@ -5333,31 +5390,57 @@ void joint_observe_fault(struct vm_fault *vmf, swp_entry_t entry)
 	css_put(&memcg->css);
 }
 
+static bool joint_anon_swap_eligible(struct vm_area_struct *vma, struct mem_cgroup *memcg)
+{
+	struct mem_cgroup *cg;
+
+	if (!vma_is_anonymous(vma) || userfaultfd_armed(vma) ||
+	    (vma->vm_flags & (VM_SHARED | VM_LOCKED_MASK | VM_SPECIAL | VM_HUGETLB |
+			      VM_MERGEABLE | VM_DROPPABLE)) ||
+	    !cgroup_subsys_on_dfl(memory_cgrp_subsys) || !hmt_ctl_flag(HMT_BPS_SCACHE) ||
+	    !hermit_backend_ready() || !READ_ONCE(total_swap_pages))
+		return false;
+
+	rcu_read_lock();
+	for (cg = memcg; cg; cg = parent_mem_cgroup(cg)) {
+		if (!READ_ONCE(cg->swap.max))
+			break;
+	}
+	rcu_read_unlock();
+	return !cg;
+}
+
 unsigned long joint_anon_orders(struct vm_area_struct *vma, unsigned long orders)
 {
 	struct mem_cgroup *memcg;
 	unsigned long margin;
+	u32 mode;
 
-	if (likely(!READ_ONCE(joint_anon_cap_enable) || !joint_enabled()) ||
-	    mem_cgroup_disabled())
+	if (likely(!static_branch_unlikely(&joint_anon_cap_key)) || mem_cgroup_disabled())
+		return orders;
+	mode = READ_ONCE(joint_anon_cap_enable);
+	if (!mode || (mode == 1 && !joint_enabled()))
 		return orders;
 
 	memcg = get_mem_cgroup_from_mm(vma->vm_mm);
-	if (joint_memory_margin(memcg, &margin)) {
+	if (mode == 1 && joint_memory_margin(memcg, &margin)) {
 		unsigned long reserve = READ_ONCE(reserve_gate_pages) ?: 512;
 		unsigned int cap = READ_ONCE(memcg->hermit_order_cap);
 
 		orders &= (BIT(cap + 1) - 1) & ~BIT(1);
 		if (!joint_relax_mode(&memcg->vmstats->joint))
 			orders &= joint_margin_mask(margin, reserve);
+	} else if (joint_anon_swap_eligible(vma, memcg)) {
+		orders = 0;
 	}
 	css_put(&memcg->css);
 	return orders;
 }
 
-unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
-			   unsigned long orders, unsigned long reserve,
-			   unsigned int *explore)
+unsigned long joint_orders_with_stream(struct vm_fault *vmf, swp_entry_t entry,
+				      unsigned long orders, unsigned long reserve,
+				      unsigned int *explore,
+				      const struct joint_stream_decision *stream_dec)
 {
 	struct mem_cgroup *memcg;
 	struct joint_state *s;
@@ -5377,13 +5460,19 @@ unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
 	original_cap = READ_ONCE(memcg->hermit_order_cap);
 	cap = original_cap;
 	up = cap ? cap + 1 : 2;
-	task_stream = joint_task_stream_check(vmf->vma->vm_mm, vmf->address) &&
+	/* A fault with a pending commit keeps its decision across knob changes. */
+	task_stream = (stream_dec ? stream_dec->admitted :
+		       joint_task_stream_check(vmf->vma->vm_mm, vmf->address)) &&
 		      !joint_deadline_active(READ_ONCE(s->relax_pause_until));
+	if (!stream_dec && task_stream && joint_cold_ro_mode())
+		task_stream = current->hermit_stream.vma_start == vmf->vma->vm_start &&
+			      current->hermit_stream.vma_end == vmf->vma->vm_end;
 	/* Explore at most one rung. Expected extra pages per eligible fault
 	 * are <= 1/128 of the current admitted size, including at order 0.
 	 */
 	if (task_stream) {
-		cap = 9;
+		cap = stream_dec ? stream_dec->max_order :
+			joint_stream_order(current->hermit_stream.stream_pages);
 	} else if (up <= 9 && (orders & BIT(up)) && margin >= reserve &&
 		   margin - reserve >= BIT(up) &&
 		   !get_random_u32_below(cap ? 128 : 384)) {
@@ -5414,6 +5503,13 @@ unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
 		atomic64_inc(&s->task_stream_admit);
 	css_put(&memcg->css);
 	return orders;
+}
+
+unsigned long joint_orders(struct vm_fault *vmf, swp_entry_t entry,
+			   unsigned long orders, unsigned long reserve,
+			   unsigned int *explore)
+{
+	return joint_orders_with_stream(vmf, entry, orders, reserve, explore, NULL);
 }
 
 int joint_stats_show(struct seq_file *m, void *unused)

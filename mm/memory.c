@@ -4620,7 +4620,9 @@ static inline unsigned long thp_swap_suitable_orders(pgoff_t swp_offset,
 	return orders;
 }
 
-static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
+static struct folio *alloc_swap_folio_common(struct vm_fault *vmf, bool observe_remote,
+					     const struct joint_stream_decision *stream_dec,
+					     bool large_only)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long candidate_orders = BIT(PMD_ORDER) - 1;
@@ -4633,6 +4635,7 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
 	gfp_t gfp;
 #ifdef CONFIG_HERMIT
 	unsigned long joint_reserve = 0;
+	unsigned int stream_order_cap = stream_dec ? stream_dec->max_order : 0;
 #endif
 	unsigned int explore = 0;
 	int order;
@@ -4657,8 +4660,10 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
 	 * expose that candidate when the extent and transport mask both agree
 	 * on PMD_ORDER; native swap-in keeps the upstream allocation policy.
 	 */
-	if (hermit_backend_entry_order(entry) == PMD_ORDER &&
-	    (hermit_backend_effective_order_mask() & BIT(PMD_ORDER)))
+	if (stream_order_cap && stream_order_cap < PMD_ORDER)
+		candidate_orders &= GENMASK(stream_order_cap, 0);
+	else if (hermit_backend_entry_order(entry) == PMD_ORDER &&
+		 (hermit_backend_effective_order_mask() & BIT(PMD_ORDER)))
 		candidate_orders |= BIT(PMD_ORDER);
 #endif
 	/*
@@ -4674,7 +4679,11 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
 #if defined(CONFIG_HERMIT) && defined(CONFIG_MEMCG) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
 	if (unlikely(joint_enabled())) {
 		joint_reserve = READ_ONCE(reserve_gate_pages) ?: 512;
-		orders = joint_orders(vmf, entry, orders, joint_reserve, &explore);
+		if (stream_dec)
+			orders = joint_orders_with_stream(vmf, entry, orders, joint_reserve,
+							  &explore, stream_dec);
+		else
+			orders = joint_orders(vmf, entry, orders, joint_reserve, &explore);
 	}
 #endif
 	if (!orders)
@@ -4737,14 +4746,29 @@ static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
 	}
 
 fallback:
-	return __alloc_swap_folio(vmf);
+	return large_only ? NULL : __alloc_swap_folio(vmf);
 }
 #else /* !CONFIG_TRANSPARENT_HUGEPAGE */
-static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote)
+static struct folio *alloc_swap_folio_common(struct vm_fault *vmf, bool observe_remote,
+					     const struct joint_stream_decision *stream_dec,
+					     bool large_only)
 {
-	return __alloc_swap_folio(vmf);
+	return large_only ? NULL : __alloc_swap_folio(vmf);
 }
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
+
+/* A zero cap records a rejected stream. Only legacy callers pass NULL. */
+static struct folio *alloc_swap_folio(struct vm_fault *vmf, bool observe_remote,
+				      unsigned int stream_order_cap)
+{
+	const struct joint_stream_decision stream_dec = {
+		.valid = true,
+		.admitted = stream_order_cap != 0,
+		.max_order = stream_order_cap,
+	};
+
+	return alloc_swap_folio_common(vmf, observe_remote, &stream_dec, false);
+}
 
 static DECLARE_WAIT_QUEUE_HEAD(swapcache_wq);
 
@@ -4838,7 +4862,8 @@ static void cold_ro_out_of_scope(void)
 
 static bool cold_ro_use_swapcache(struct vm_fault *vmf, swp_entry_t entry,
 				  int remote_order, u32 mode,
-				  bool *cold_write_order0)
+				  bool *cold_write_order0,
+				  struct joint_stream_decision *stream_dec)
 {
 	struct mm_struct *mm = vmf->vma->vm_mm;
 
@@ -4848,8 +4873,10 @@ static bool cold_ro_use_swapcache(struct vm_fault *vmf, swp_entry_t entry,
 		joint_task_stream_reset();
 		return false;
 	}
-	if (joint_task_stream_check(mm, vmf->address)) {
+	if (joint_task_stream_eval(vmf, stream_dec)) {
 		joint_cold_ro_count(COLD_STREAM_DIRECT, 1);
+		if (stream_dec->max_order >= PMD_ORDER)
+			joint_cold_ro_count(COLD_STREAM_STAGE2, 1);
 		return false;
 	}
 	if (mode == 1 && remote_order > 0 &&
@@ -4858,7 +4885,6 @@ static bool cold_ro_use_swapcache(struct vm_fault *vmf, swp_entry_t entry,
 
 	/* Both diversions bypass the observation in joint_orders(). */
 	joint_observe_fault(vmf, entry);
-	joint_task_stream_record_order(0);
 	if (vmf->flags & FAULT_FLAG_WRITE) {
 		*cold_write_order0 = true;
 		joint_cold_ro_count(COLD_WR_DIRECT_O0, 1);
@@ -4885,6 +4911,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	DECLARE_WAITQUEUE(wait, current);
 	struct page *page;
 	struct swap_info_struct *si = NULL;
+	struct joint_stream_decision stream_dec = {};
 	rmap_t rmap_flags = RMAP_NONE;
 	bool need_clear_cache = false;
 	bool exclusive = false;
@@ -4983,22 +5010,15 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		swap_update_readahead(folio, vma, vmf->address);
 #ifdef CONFIG_HERMIT
 		if (unlikely(joint_cold_ro_mode())) {
-			bool remote = hermit_backend_entry_remote(entry);
-			/* SWP_SYNCHRONOUS_IO is stable while si is pinned. */
-			bool sync = data_race(si->flags & SWP_SYNCHRONOUS_IO);
-
-			if (!cold_ro_stream_scope(vmf) && (remote || sync)) {
+			if (!cold_ro_stream_scope(vmf)) {
 				cold_ro_out_of_scope();
-			} else if (remote) {
-				if (!(vmf->flags & FAULT_FLAG_UNSHARE) &&
-				    pte_swp_exclusive(vmf->orig_pte) &&
-				    !pte_swp_uffd_wp(vmf->orig_pte)) {
-					joint_task_stream_check(vma->vm_mm,
-								vmf->address);
-					joint_task_stream_record_order(folio_order(folio));
-				} else {
+			} else if (hermit_backend_entry_remote(entry)) {
+				if ((vmf->flags & FAULT_FLAG_UNSHARE) ||
+				    !pte_swp_exclusive(vmf->orig_pte) ||
+				    pte_swp_uffd_wp(vmf->orig_pte) || __swap_count(entry) != 1)
 					joint_task_stream_reset();
-				}
+				else if (joint_stream_advance_hits())
+					joint_task_stream_eval(vmf, &stream_dec);
 				joint_cold_ro_count(COLD_CACHE_HITS, 1);
 			}
 		}
@@ -5011,6 +5031,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		bool synchronous_direct =
 			data_race(si->flags & SWP_SYNCHRONOUS_IO);
 		bool cold_write_order0 = false, observe_remote = false;
+		u32 mode = joint_cold_ro_mode();
 #ifdef CONFIG_HERMIT
 		/*
 		 * Hermit direct swap-in does not access the native swap device:
@@ -5026,7 +5047,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		bool cold_ro_single_cache = false;
 		bool bypass = hmt_ctl_flag(HMT_BPS_SCACHE) &&
 			      hermit_backend_ready();
-		u32 mode = joint_cold_ro_mode();
 		int remote_order = (bypass || mode) ?
 				   hermit_backend_entry_order(entry) : -ENOENT;
 		bool hermit_direct = bypass && remote_order >= 0;
@@ -5038,20 +5058,28 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				if (observe_remote || synchronous_direct)
 					cold_ro_out_of_scope();
 			} else if (cold_ro_use_swapcache(vmf, entry, remote_order,
-							 mode, &cold_write_order0)) {
+							 mode, &cold_write_order0,
+							 &stream_dec)) {
 				cold_ro_single_cache = true;
 				hermit_direct = false;
 				synchronous_direct = false;
 			}
 		}
 
-		if (hermit_direct && !cold_write_order0)
-			coalesced = hermit_coalesce(vmf, si, &swapcache_wq);
+		/* Only faults without a task decision use the CPU-local stride gate. */
+		if (hermit_direct && !cold_write_order0 &&
+		    (!stream_dec.valid || stream_dec.coalesce_admitted))
+			coalesced = hermit_coalesce(vmf, si, &swapcache_wq,
+						    stream_dec.coalesce_admitted,
+						    stream_dec.max_order);
 		if (coalesced > 0) {
 			if (observe_remote)
 				joint_observe_fault(vmf, entry);
-			if (current->mm == vma->vm_mm &&
-			    !(vmf->flags & FAULT_FLAG_REMOTE))
+			if (stream_dec.valid)
+				joint_task_stream_commit(vmf, &stream_dec,
+					ALIGN_DOWN(vmf->address, (unsigned long)coalesced * PAGE_SIZE),
+					coalesced);
+			else if (current->mm == vma->vm_mm && !(vmf->flags & FAULT_FLAG_REMOTE))
 				joint_task_stream_record_order(ilog2(coalesced));
 			hermit_major_fault = true;
 			adc_interval.subtype = ADC_SWAP_MAJOR;
@@ -5069,12 +5097,33 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 #endif
 		     ) &&
 		    __swap_count(entry) == 1) {
+			bool stream_ro_large_only = mode == 2 && stream_dec.valid &&
+				stream_dec.admitted && !(vmf->flags & FAULT_FLAG_WRITE);
+
 			/* skip swapcache */
-			folio = hermit_adc_call(ADC_ALLOC_PAGE, cold_write_order0 ?
-					__alloc_swap_folio(vmf) :
-					alloc_swap_folio(vmf, observe_remote));
+			{
+				HERMIT_ADC_SCOPE(ADC_ALLOC_PAGE);
+
+				if (cold_write_order0)
+					folio = __alloc_swap_folio(vmf);
+				else if (stream_ro_large_only)
+					folio = alloc_swap_folio_common(vmf, observe_remote,
+									&stream_dec, true);
+				else if (stream_dec.valid)
+					folio = alloc_swap_folio(vmf, observe_remote,
+							stream_dec.admitted ? stream_dec.max_order : 0);
+				else
+					folio = alloc_swap_folio_common(vmf, observe_remote, NULL, false);
+			}
+#ifdef CONFIG_HERMIT
+			if (stream_ro_large_only && !folio) {
+				joint_cold_ro_count(COLD_STREAM_O0_CACHE, 1);
+				joint_cold_ro_count(COLD_RO_TO_CACHE, 1);
+				goto single_cache;
+			}
+#endif
 			if (folio) {
-				if (current->mm == vma->vm_mm &&
+				if (!stream_dec.valid && current->mm == vma->vm_mm &&
 				    !(vmf->flags & FAULT_FLAG_REMOTE))
 					joint_task_stream_record_order(folio_order(folio));
 				__folio_set_locked(folio);
@@ -5135,6 +5184,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 						if (retain)
 							hermit_retain_count(RETAIN_REVALIDATE);
 						retain = false;
+						stream_dec.valid = false;
 						need_clear_cache = false;
 						folio_unlock(folio);
 						folio_put(folio);
@@ -5170,6 +5220,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 			}
 #ifdef CONFIG_HERMIT
 		} else if (cold_ro_single_cache) {
+single_cache:
 			folio = read_swap_cache_async(entry, GFP_HIGHUSER_MOVABLE,
 						      vma, vmf->address, NULL);
 			swapcache = folio;
@@ -5498,6 +5549,8 @@ check_folio:
 			set_ptes(vma->vm_mm, address, ptep, pte, nr_pages);
 	}
 #ifdef CONFIG_HERMIT
+	if (stream_dec.valid)
+		joint_task_stream_commit(vmf, &stream_dec, address, nr_pages);
 	if (unlikely(READ_ONCE(reserve_gate_pages)) && (need_clear_cache || retain))
 		hermit_residency_count(folio_order(folio), INSTALLED);
 	/*

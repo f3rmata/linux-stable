@@ -33,11 +33,11 @@ static u32 coalesce_mode __read_mostly = 1, coalesce_max_order __read_mostly = 4
 static u32 stride_min_run __read_mostly = 12, stride_max_gap __read_mostly = 16;
 
 enum co_event {
-	ATTEMPT, OK2, OK4, OK9, PRESENT_PAGES, SWAP_PAGES, GATE, SHAPE, SLOT,
+	ATTEMPT, OK2, OK4, OK6, OK9, PRESENT_PAGES, SWAP_PAGES, GATE, SHAPE, SLOT,
 	OWNER, DUP, RESERVE, ALLOC, CHARGE, IO, RACE, BUSY, PIN, NATIVE, NR_EVENTS
 };
 static const char *const event_names[] = {
-	"attempts", "success_order2", "success_order4", "success_order9",
+	"attempts", "success_order2", "success_order4", "success_order6", "success_order9",
 	"present_pages", "swap_pages", "gate", "shape", "swap_slot", "owner",
 	"duplicate", "reserve", "allocation", "charge", "io", "pte_race",
 	"folio_busy", "external_reference", "native_extent"
@@ -87,7 +87,7 @@ static int knob_set(void *data, u64 value)
 	u32 *knob = data;
 
 	if ((knob == &coalesce_mode && value > 1) ||
-	    (knob == &coalesce_max_order && value != 2 && value != 4 && value != 9) ||
+	    (knob == &coalesce_max_order && value != 2 && value != 4 && value != 6 && value != 9) ||
 	    (knob == &stride_min_run && (value < 2 || value > HPAGE_PMD_NR)) ||
 	    (knob == &stride_max_gap && (!value || value > HPAGE_PMD_NR)))
 		return -EINVAL;
@@ -223,31 +223,47 @@ static struct folio *resident(struct window *w, unsigned int i, pte_t pte)
 	return old;
 }
 
-static enum co_event snapshot(struct window *w)
+static enum co_event snapshot_check(struct window *w, unsigned int i, pte_t p)
+{
+	if (pte_present(p))
+		return resident(w, i, p) ? 0 : SHAPE;
+	return slot_check(w, p, false);
+}
+
+static enum co_event snapshot(struct window *w, unsigned int *viable_order)
 {
 	struct vm_fault *vmf = w->vmf;
 	spinlock_t *ptl;
 	pte_t *pt = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd, w->start, &ptl);
 	unsigned int i, demand = (vmf->address - w->start) >> PAGE_SHIFT;
+	unsigned int base4 = ALIGN_DOWN(demand, 4);
 	enum co_event err = RACE;
 
+	*viable_order = PMD_ORDER;
 	if (!pt)
 		return err;
 	if (!pte_same(ptep_get(pt + demand), vmf->orig_pte))
 		goto unlock;
+	/* Every candidate contains the aligned order-2 demand block. */
+	for (i = base4; i < base4 + 4; i++) {
+		err = snapshot_check(w, i, ptep_get(pt + i));
+		if (err) {
+			*viable_order = 0;
+			goto unlock;
+		}
+	}
 	for (i = 0; i < w->nr; i++) {
 		pte_t p = ptep_get(pt + i);
 
-		w->members[i].pte = p;
-		if (pte_present(p)) {
-			if (resident(w, i, p))
-				continue;
-			err = SHAPE;
+		err = snapshot_check(w, i, p);
+		if (err) {
+			/* Larger aligned windows would include the same bad PTE. */
+			*viable_order = (i == demand) ? 0 : __fls(demand ^ i);
 			goto unlock;
 		}
-		err = slot_check(w, p, false);
-		if (err)
-			goto unlock;
+		w->members[i].pte = p;
+		if (pte_present(p))
+			continue;
 		w->slots[w->swapped++] = (struct slot) {
 			.entry = pte_to_swp_entry(p), .index = i,
 		};
@@ -366,6 +382,7 @@ static enum co_event install(struct window *w, void *shadow)
 	pte_t *pt;
 	unsigned int i;
 	bool dirty = false;
+	bool write_fault = vmf->flags & FAULT_FLAG_WRITE;
 	enum co_event err = RACE;
 
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, w->start, end);
@@ -425,7 +442,7 @@ static enum co_event install(struct window *w, void *shadow)
 		folio_remove_rmap_pte(m->locked, pte_page(m->pte), vma);
 	}
 	folio_mark_uptodate(new);
-	if (dirty)
+	if (dirty || write_fault)
 		folio_set_dirty(new);
 	/* Keep the allocation reference across PTL release and slot cleanup. */
 	folio_ref_add(new, w->nr);
@@ -449,6 +466,8 @@ static enum co_event install(struct window *w, void *shadow)
 				p = pte_mksoft_dirty(p);
 			if ((vma->vm_flags & VM_WRITE) && !pte_needs_soft_dirty_wp(vma, p))
 				p = pte_mkwrite(p, vma);
+			if (addr == vmf->address && write_fault)
+				p = pte_mkdirty(pte_mkwrite(p, vma));
 			if (addr != vmf->address)
 				p = pte_mkold(p);
 			if (addr != vmf->address && hermit_mthp_tracking() &&
@@ -635,20 +654,27 @@ report:
 }
 
 static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
-		     unsigned int order, wait_queue_head_t *wait)
+		     unsigned int order, wait_queue_head_t *wait,
+		     bool allow_charge_reclaim, unsigned int *viable_order)
 {
+	static const enum co_event success[] = {
+		[2] = OK2, [4] = OK4, [6] = OK6, [9] = OK9,
+	};
 	unsigned int nr = 1U << order, i;
 	swp_entry_t demand = pte_to_swp_entry(vmf->orig_pte);
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long start = ALIGN_DOWN(vmf->address, nr * PAGE_SIZE);
-	gfp_t gfp = (vma_thp_gfp_mask(vma) & ~__GFP_DIRECT_RECLAIM) |
-		    __GFP_NORETRY | __GFP_NOWARN;
+	gfp_t alloc_gfp = (vma_thp_gfp_mask(vma) & ~__GFP_DIRECT_RECLAIM) |
+			  __GFP_NORETRY | __GFP_NOWARN;
+	gfp_t charge_gfp = allow_charge_reclaim ?
+		(GFP_HIGHUSER_MOVABLE | __GFP_NORETRY | __GFP_NOWARN) : alloc_gfp;
+	gfp_t meta_gfp = allow_charge_reclaim ?
+		(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN) : (GFP_NOWAIT | __GFP_NOWARN);
 	struct window *w;
 	enum co_event err = ALLOC;
 
 	this_cpu_inc(co_stats[ATTEMPT]);
-	w = kvzalloc(struct_size(w, members, nr) + nr * sizeof(struct slot),
-		     GFP_NOWAIT | __GFP_NOWARN);
+	w = kvzalloc(struct_size(w, members, nr) + nr * sizeof(struct slot), meta_gfp);
 	if (!w)
 		goto count;
 	w->slots = (void *)&w->members[nr];
@@ -657,20 +683,20 @@ static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
 	w->start = start;
 	w->nr = nr;
 	w->id = lookup_swap_cgroup_id(demand);
-	err = snapshot(w);
+	err = snapshot(w, viable_order);
 	if (err)
-		goto out;
-	w->new = vma_alloc_folio(gfp, order, vma, start);
+		goto free_window;
+	w->new = vma_alloc_folio(alloc_gfp, order, vma, start);
 	if (!w->new) {
 		err = ALLOC;
-		goto out;
+		goto free_window;
+	}
+	if (mem_cgroup_swapin_charge_folio(w->new, vma->vm_mm, charge_gfp, demand)) {
+		err = CHARGE;
+		goto out_unlocked;
 	}
 	__folio_set_locked(w->new);
 	__folio_set_swapbacked(w->new);
-	if (mem_cgroup_swapin_charge_folio(w->new, vma->vm_mm, gfp, demand)) {
-		err = CHARGE;
-		goto out;
-	}
 	if (!w->id || mem_cgroup_id(folio_memcg(w->new)) != w->id) {
 		err = OWNER;
 		goto out;
@@ -690,13 +716,13 @@ static int try_order(struct vm_fault *vmf, struct swap_info_struct *si,
 		release_old(w);
 		this_cpu_add(co_stats[PRESENT_PAGES], nr - w->swapped);
 		this_cpu_add(co_stats[SWAP_PAGES], w->swapped);
-		this_cpu_inc(co_stats[order == 2 ? OK2 : order == 4 ? OK4 : OK9]);
+		this_cpu_inc(co_stats[success[order]]);
 	}
 out:
-	if (w->new) {
-		folio_unlock(w->new);
-		folio_put(w->new);
-	}
+	folio_unlock(w->new);
+out_unlocked:
+	folio_put(w->new);
+free_window:
 	kvfree(w);
 count:
 	if (err)
@@ -707,17 +733,19 @@ count:
 }
 
 int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
-		    wait_queue_head_t *wait)
+		    wait_queue_head_t *wait, bool stream_admitted, unsigned int stream_max_order)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned int mode = READ_ONCE(coalesce_mode);
-	unsigned int top = READ_ONCE(coalesce_max_order), order;
-	unsigned long orders = BIT(2) | BIT(4) | BIT(9), reserve;
-	struct mem_cgroup *cg;
+	unsigned int top = READ_ONCE(coalesce_max_order), eff_top, order;
+	unsigned long orders = BIT(2) | BIT(4) | BIT(6) | BIT(9), reserve;
 	swp_entry_t e = pte_to_swp_entry(vmf->orig_pte);
 
 	if ((!mode && !targeted_enabled()) ||
-	    (vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_UNSHARE)) ||
+	    (vmf->flags & FAULT_FLAG_UNSHARE) ||
+	    ((vmf->flags & FAULT_FLAG_WRITE) &&
+	     (!stream_admitted || !(vma->vm_flags & VM_WRITE) ||
+	      pte_swp_uffd_wp(vmf->orig_pte) || vma_soft_dirty_enabled(vma))) ||
 	    !vma_is_anonymous(vma) || (vma->vm_flags & (VM_SHARED | VM_LOCKED_MASK |
 	    VM_SPECIAL | VM_MERGEABLE | VM_DROPPABLE | VM_HUGETLB)) ||
 	    userfaultfd_armed(vma) || !zswap_never_enabled() ||
@@ -725,36 +753,45 @@ int hermit_coalesce(struct vm_fault *vmf, struct swap_info_struct *si,
 	    !pte_swp_exclusive(vmf->orig_pte))
 		return 0;
 	/* A sequential boundary can still queue a PMD with Route A off. */
-	if (!sequential(vmf) || !mode)
+	if ((!stream_admitted && !sequential(vmf)) || !mode)
 		return 0;
 	/* Preserve the native extent fast path and its B1 retention. */
 	if (hermit_backend_entry_order(e) > 0)
 		return 0;
-	orders &= (BIT(top + 1) - 1) & hermit_backend_effective_order_mask();
+	eff_top = stream_admitted ? min(top, stream_max_order) : top;
+	orders &= (BIT(eff_top + 1) - 1) & hermit_backend_effective_order_mask();
 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT, orders);
 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
 	reserve = READ_ONCE(reserve_gate_pages);
 	if (joint_enabled()) {
-		rcu_read_lock();
-		cg = mem_cgroup_from_id(lookup_swap_cgroup_id(e));
-		if (cg)
-			orders &= BIT(READ_ONCE(cg->hermit_order_cap) + 1) - 1;
-		rcu_read_unlock();
+		if (!stream_admitted) {
+			struct mem_cgroup *cg;
+
+			rcu_read_lock();
+			cg = mem_cgroup_from_id(lookup_swap_cgroup_id(e));
+			if (cg)
+				orders &= BIT(READ_ONCE(cg->hermit_order_cap) + 1) - 1;
+			rcu_read_unlock();
+		}
 		reserve = reserve ?: 512;
 	}
 	if (!orders)
 		this_cpu_inc(co_stats[GATE]);
 	while (orders) {
+		unsigned int viable_order = PMD_ORDER;
 		int nr;
+
 		order = __fls(orders);
 		orders &= ~BIT(order);
 		if (hermit_reserve_reject(vma->vm_mm, e, order, reserve)) {
 			this_cpu_inc(co_stats[GATE]);
 			continue;
 		}
-		nr = try_order(vmf, si, order, wait);
+		nr = try_order(vmf, si, order, wait, stream_admitted, &viable_order);
 		if (nr)
 			return max(nr, 0);
+		if (viable_order < order)
+			orders &= viable_order >= 2 ? (BIT(viable_order + 1) - 1) : 0;
 	}
 	return 0;
 }

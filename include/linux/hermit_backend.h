@@ -2,6 +2,7 @@
 #ifndef _LINUX_HERMIT_BACKEND_H
 #define _LINUX_HERMIT_BACKEND_H
 
+#include <linux/jump_label.h>
 #include <linux/swap.h>
 
 struct folio;
@@ -86,7 +87,14 @@ void hermit_backend_account(unsigned int order, bool store, bool fallback,
 			    int error);
 int hermit_backend_debugfs_init(struct dentry *root);
 /* Records (entry, address) while try_to_unmap_one() installs a swap PTE. */
-void hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
-			  unsigned long address);
+DECLARE_STATIC_KEY_FALSE(hermit_va_reserve_key);
+void __hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
+			    unsigned long address);
+static inline void hermit_va_note_unmap(swp_entry_t entry, struct mm_struct *mm,
+					unsigned long address)
+{
+	if (static_branch_unlikely(&hermit_va_reserve_key))
+		__hermit_va_note_unmap(entry, mm, address);
+}
 
 #endif
